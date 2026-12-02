@@ -1,0 +1,464 @@
+diff --git a/src/main/java/org/edumips64/client/Simulator.java b/src/main/java/org/edumips64/client/Simulator.java
+index ee512aa..b907b6d 100644
+--- a/src/main/java/org/edumips64/client/Simulator.java
++++ b/src/main/java/org/edumips64/client/Simulator.java
+@@ -38,6 +38,7 @@ import org.edumips64.core.is.UnsupportedSyscallException;
+ import org.edumips64.core.parser.Parser;
+ import org.edumips64.core.parser.ParserMultiException;
+ import org.edumips64.core.cache.CacheConfig;
++import org.edumips64.core.is.Isa;
+ import org.edumips64.utils.ConfigKey;
+ import org.edumips64.utils.ConfigStore;
+ import org.edumips64.utils.CycleBuilder;
+@@ -76,10 +77,19 @@ public class Simulator {
+   private Logger logger = Logger.getLogger("simulator");
+   private String supportedInstructions;
+ 
++  // Last cache configuration requested by the UI, so that it survives an ISA change.
++  private CacheConfig lastL1dConfig = null;
++  private CacheConfig lastL1iConfig = null;
++
+   public Simulator() {
+     info("Initializing the simulator");
+-    // Simulator initialization.
+     config = new InMemoryConfigStore(ConfigStore.defaults);
++    init();
++    info("initialization complete!");
++  }
++
++  /** Builds memory, CPU, parser and I/O from the current configuration (including the ISA). */
++  private void init() {
+     memory = new Memory();
+     symTab = new SymbolTable(memory);
+     stdout = new StringWriter();
+@@ -95,8 +105,30 @@ public class Simulator {
+     InstructionBuilder instructionBuilder = new InstructionBuilder(memory, iom, cpu, cachesim, config);
+     parser = new Parser(fu, symTab, memory, instructionBuilder);
+     resultFactory = new ResultFactory(cpu, memory, cachesim, stdout, cycleBuilder);
+-    supportedInstructions = instructionBuilder.getSupportedInstructionString();
+-    info("initialization complete!");
++    String instructions = instructionBuilder.getSupportedInstructionString();
++    if (Isa.fromConfigValue(config.getString(ConfigKey.ISA)) == Isa.RISCV64) {
++      // Pseudo-instructions and the halt shortcut are handled by the parser, not by the dictionary.
++      instructions += "|li|mv|nop|j|ret|beqz|bnez|halt";
++    }
++    supportedInstructions = instructions;
++    if (lastL1dConfig != null && lastL1iConfig != null) {
++      cachesim.getL1InstructionCache().setConfig(lastL1iConfig);
++      cachesim.getL1DataCache().setConfig(lastL1dConfig);
++    }
++  }
++
++  /**
++   * Switches the instruction set ("mips64" or "riscv64"). Rebuilds the whole simulator because the
++   * instruction dictionary and the register names depend on the ISA; forwarding and cache settings
++   * are kept. Returns the initial state, like reset().
++   */
++  public Result setIsa(String name) {
++    Isa requested = Isa.fromConfigValue(name);
++    info("Switching ISA to " + requested.getConfigValue());
++    config.putString(ConfigKey.ISA, requested.getConfigValue());
++    lastParsingErrors = null;
++    init();
++    return reset();
+   }
+ 
+   public Result setForwarding(boolean enabled) {
+@@ -110,6 +142,8 @@ public class Simulator {
+   }
+ 
+   public Result setCacheConfig(CacheConfig l1d_config, CacheConfig l1i_config)  {
++    lastL1dConfig = l1d_config;
++    lastL1iConfig = l1i_config;
+     cpu.reset();
+     cachesim.getL1InstructionCache().setConfig(l1i_config);
+     cachesim.getL1DataCache().setConfig(l1d_config);
+diff --git a/src/main/java/org/edumips64/client/Worker.java b/src/main/java/org/edumips64/client/Worker.java
+index b2e1914..de4b3eb 100644
+--- a/src/main/java/org/edumips64/client/Worker.java
++++ b/src/main/java/org/edumips64/client/Worker.java
+@@ -83,6 +83,12 @@ public class Worker implements EntryPoint {
+             boolean forwardingEnabled = data.getAsAny("enabled").asBoolean();
+             postMessage(withMethod(simulator.setForwarding(forwardingEnabled), method));
+             break;
++          case "setisa":
++            String isaName = data.getAsAny("isa").asString();
++            clearPendingInput();
++            postMessage(withMethod(simulator.setIsa(isaName), method));
++            parsingSimulator.setIsa(isaName);
++            break;
+           case "setcacheconfig":
+             JsPropertyMap<Object> config = Js.cast(data.get("config"));
+             JsPropertyMap<Object> l1d = Js.cast(config.get("l1d"));
+diff --git a/src/test/webapp/riscv-isa.spec.js b/src/test/webapp/riscv-isa.spec.js
+new file mode 100644
+index 0000000..9f723d0
+--- /dev/null
++++ b/src/test/webapp/riscv-isa.spec.js
+@@ -0,0 +1,78 @@
++const { test, expect } = require('./fixtures');
++const {
++  targetUri,
++  removeOverlay,
++  waitForPageReady,
++  loadProgram,
++  runToCompletion,
++} = require('./test-utils');
++
++const STORAGE_PREFIX = 'edumips64:v1:';
++
++async function clearSettings(page) {
++  await page.evaluate((prefix) => {
++    const keys = [];
++    for (let i = 0; i < window.localStorage.length; i++) {
++      const k = window.localStorage.key(i);
++      if (k && k.startsWith(prefix)) keys.push(k);
++    }
++    keys.forEach((k) => window.localStorage.removeItem(k));
++  }, STORAGE_PREFIX);
++}
++
++test.beforeEach(async ({ page }) => {
++  await page.goto(targetUri);
++  await clearSettings(page);
++  await page.reload();
++  await waitForPageReady(page);
++  await removeOverlay(page);
++});
++
++test.afterEach(async ({ page }) => {
++  await clearSettings(page);
++});
++
++async function selectIsa(page, isa) {
++  const summary = page.getByRole('button', { name: /General Settings/ });
++  await summary.waitFor({ state: 'visible' });
++  if ((await summary.getAttribute('aria-expanded')) !== 'true') {
++    await summary.click();
++  }
++  await page.getByTestId(`isa-${isa}`).click();
++  await expect(page.getByTestId(`isa-${isa}`)).toHaveAttribute('aria-pressed', 'true');
++}
++
++async function stat(page, id) {
++  return parseInt((await page.locator(id).textContent()) || '0', 10);
++}
++
++// RISC-V version of the issue51 loop: 6 instructions, 17 cycles without
++// forwarding (the web default). Same numbers as the MIPS64 version in
++// forwarding.spec.js and as the Java core (checked with the Java driver).
++const RISCV_LOOP = `.code
++          addi    x1, x0, 2
++start:    addi    x1, x1, -1
++          bne     x1, x0, start
++          halt
++`;
++
++test('the RISC-V instruction set can be selected and runs a program', async ({ page }) => {
++  await selectIsa(page, 'riscv64');
++  await loadProgram(page, RISCV_LOOP);
++  await runToCompletion(page);
++  expect(await stat(page, '#stat-instructions')).toBe(6);
++  expect(await stat(page, '#stat-cycles')).toBe(17);
++});
++
++test('the choice of instruction set is persisted', async ({ page }) => {
++  await selectIsa(page, 'riscv64');
++  const stored = await page.evaluate((p) => window.localStorage.getItem(p + 'isa'), STORAGE_PREFIX);
++  expect(JSON.parse(stored)).toBe('riscv64');
++});
++
++test('the default sample is replaced when the instruction set changes', async ({ page }) => {
++  await selectIsa(page, 'riscv64');
++  await expect(page.locator('.monaco-editor')).toContainText('somma');
++  await selectIsa(page, 'mips64');
++  await expect(page.locator('.monaco-editor')).toContainText('daddi');
++});
+diff --git a/src/webapp/components/Code.js b/src/webapp/components/Code.js
+index 29f964b..2ce651c 100644
+--- a/src/webapp/components/Code.js
++++ b/src/webapp/components/Code.js
+@@ -76,7 +76,7 @@ const Code = (props) => {
+           [instructionRegex, 'keyword'],
+           [/\.[a-zA-Z_][\w]*/, 'strong'], // directives
+           [/[#,]/, 'delimiter'],
+-          [/\br(?:\d{1,2})\b/, 'string'],
++          [/\b[rx](?:\d{1,2})\b/, 'string'],
+           [/\d+/, 'number'],
+           [/".*?"/, 'regexp'],
+           [/;.*/, 'comment'],
+diff --git a/src/webapp/components/Registers.js b/src/webapp/components/Registers.js
+index 80bbf3b..4fc0a4c 100644
+--- a/src/webapp/components/Registers.js
++++ b/src/webapp/components/Registers.js
+@@ -34,7 +34,9 @@ const Register = ({ register }) => {
+   );
+ };
+ 
+-const Registers = ({ gpr, fpu, special }) => {
++const Registers = ({ gpr, fpu, special, isa }) => {
++  // RISC-V mode implements RV64IM only: no floating point registers.
++  const showFpu = isa !== 'riscv64';
+   return (
+     <div>
+       <table id="registers">
+@@ -44,11 +46,11 @@ const Registers = ({ gpr, fpu, special }) => {
+             gpr.map((register, i) => (
+               <tr key={i}>
+                 <Register register={register} />
+-                <Register register={fpu[i]} />
++                {showFpu && <Register register={fpu[i]} />}
+               </tr>
+             ))
+           }
+-          {special
++          {(showFpu ? special : [])
+             .filter((r) => r.name != 'FCSR')
+             .map((register) => (
+               <tr key={register.name}>
+diff --git a/src/webapp/components/Settings.js b/src/webapp/components/Settings.js
+index cc2046a..a5c2666 100644
+--- a/src/webapp/components/Settings.js
++++ b/src/webapp/components/Settings.js
+@@ -39,6 +39,8 @@ const Settings = ({
+   setAccordionAlerts,
+   forwarding,
+   setForwarding,
++  isa,
++  setIsa,
+   stepStride,
+   setStepStride,
+   executionDelayMs,
+@@ -53,6 +55,8 @@ const Settings = ({
+   // changed, so we only allow toggling it when the simulator is not running
+   // a program. This mirrors the way `CacheConfig` grays out its inputs.
+   const forwardingDisabled = status === 'RUNNING';
++  // Changing the ISA rebuilds the simulator, so it is locked while a program runs.
++  const isaDisabled = status === 'RUNNING';
+   const handleColorChange = (key) => (e) => {
+     // `pipelineColors` may be undefined when the parent doesn't wire the
+     // setting (e.g. older callers); guard so we always start from a complete
+@@ -130,6 +134,31 @@ const Settings = ({
+             }
+           />
+         </Box>
++        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
++          <Typography
++            sx={{
++              fontSize: '0.85rem',
++              color: isaDisabled ? 'text.disabled' : 'text.primary',
++            }}
++          >
++            Instruction set
++          </Typography>
++          <ToggleButtonGroup
++            exclusive
++            size="small"
++            value={isa}
++            disabled={isaDisabled}
++            onChange={(_, value) => value && setIsa(value)}
++            aria-label="Instruction set"
++          >
++            <ToggleButton value="mips64" data-testid="isa-mips64">
++              MIPS64
++            </ToggleButton>
++            <ToggleButton value="riscv64" data-testid="isa-riscv64">
++              RISC-V
++            </ToggleButton>
++          </ToggleButtonGroup>
++        </Box>
+         <Box>
+           <FormControlLabel
+             control={
+diff --git a/src/webapp/components/Simulator.js b/src/webapp/components/Simulator.js
+index cce15d0..ec9c9f5 100644
+--- a/src/webapp/components/Simulator.js
++++ b/src/webapp/components/Simulator.js
+@@ -31,7 +31,7 @@ import CssBaseline from '@mui/material/CssBaseline';
+ import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
+ import Typography from '@mui/material/Typography';
+ 
+-import SampleProgram from '../data/SampleProgram';
++import SampleProgram, { SampleProgramRiscv } from '../data/SampleProgram';
+ 
+ import { debounce, isEqual } from 'lodash';
+ import Settings from './Settings';
+@@ -62,6 +62,10 @@ const Simulator = ({worker, initialState, appInsights}) => {
+   const [fontSize, setFontSize] = useSetting(SettingKey.FONT_SIZE);
+   const [accordionAlerts, setAccordionAlerts] = useSetting(SettingKey.ACCORDION_ALERTS);
+   const [forwarding, setForwarding] = useSetting(SettingKey.FORWARDING);
++  const [isa, setIsa] = useSetting(SettingKey.ISA);
++  const [validInstructions, setValidInstructions] = React.useState(
++    initialState.validInstructions,
++  );
+   const [stepStride, setStepStride] = useSetting(SettingKey.STEP_STRIDE);
+   const [executionDelayMs, setExecutionDelayMs] = useSetting(
+     SettingKey.EXECUTION_DELAY_MS,
+@@ -109,6 +113,30 @@ const Simulator = ({worker, initialState, appInsights}) => {
+     worker.setForwarding(forwarding);
+   }, [forwarding]);
+ 
++  // Keep the simulator worker's instruction set in sync with the persisted
++  // setting. The worker rebuilds the whole simulator when the ISA changes
++  // (instruction dictionary and register names depend on it), so the
++  // reply carries the new initial state and the list of valid mnemonics.
++  // If the editor still holds the default sample of the other ISA, it is
++  // replaced by the default sample of the selected one.
++  const isaFirstRun = React.useRef(true);
++  React.useEffect(() => {
++    worker.setIsa(isa);
++    if (isaFirstRun.current) {
++      isaFirstRun.current = false;
++      if (isa === 'riscv64') {
++        setCode((c) => (c === SampleProgram ? SampleProgramRiscv : c));
++      }
++      return;
++    }
++    setCode((c) => {
++      if (c === SampleProgram || c === SampleProgramRiscv) {
++        return isa === 'riscv64' ? SampleProgramRiscv : SampleProgram;
++      }
++      return c;
++    });
++  }, [isa]);
++
+   // Track expanded state for each accordion
+   const [expandedAccordions, setExpandedAccordions] = useSetting(SettingKey.EXPANDED_ACCORDIONS);
+ 
+@@ -249,6 +277,14 @@ const Simulator = ({worker, initialState, appInsights}) => {
+       return;
+     }
+ 
++    if (result.method === 'setisa') {
++      setValidInstructions(result.validInstructions);
++      setStdout('');
++      setInputRequest(null);
++      applyResultState(result);
++      return;
++    }
++
+     if (result.inputRequested) {
+       applyResultState(result);
+       setExecuting(false);
+@@ -584,7 +620,7 @@ const Simulator = ({worker, initialState, appInsights}) => {
+               running={simulatorRunning}
+               viMode={viMode}
+               fontSize={fontSize}
+-              validInstructions={initialState.validInstructions}
++              validInstructions={validInstructions}
+               paletteMode={paletteMode}
+               onEditorReady={handleEditorReady}
+             />
+@@ -637,7 +673,7 @@ const Simulator = ({worker, initialState, appInsights}) => {
+                 </Typography>
+               </AccordionSummary>
+               <AccordionDetails>
+-                <Registers {...registers} />
++                <Registers {...registers} isa={isa} />
+               </AccordionDetails>
+             </Accordion>
+             <Accordion 
+@@ -708,6 +744,8 @@ const Simulator = ({worker, initialState, appInsights}) => {
+                   setAccordionAlerts={setAccordionAlerts}
+                   forwarding={forwarding}
+                   setForwarding={setForwarding}
++                  isa={isa}
++                  setIsa={setIsa}
+                   stepStride={stepStride}
+                   setStepStride={setStepStride}
+                   executionDelayMs={executionDelayMs}
+diff --git a/src/webapp/data/SampleProgram.js b/src/webapp/data/SampleProgram.js
+index 5e8598c..ba250e7 100644
+--- a/src/webapp/data/SampleProgram.js
++++ b/src/webapp/data/SampleProgram.js
+@@ -40,3 +40,33 @@ loop:
+ `;
+ 
+ export default SampleProgram;
++
++// Sample RISC-V (RV64IM) program, shown when the RISC-V instruction set is selected.
++export const SampleProgramRiscv = `; EduMIPS64 Web - programma di prova RISC-V (RV64IM).
++                .data
++params:         .space    24          ; blocco di parametri per ecall 5: indirizzi 0, 8 e 16
++format_str:     .asciiz   "%s: %d\\n"  ; all'indirizzo 24
++label_str:      .asciiz   "somma"     ; all'indirizzo 32
++
++                .code
++        ; Ciclo di 1000 iterazioni: guarda come cambiano x6 e x7 nella sezione Registers.
++        addi    x6, x0, 1000
++loop:
++        addi    x6, x6, -1
++        addi    x7, x7, 2
++        bne     x6, x0, loop
++
++        ; ecall 5 (printf): a7 = 5, a0 = indirizzo del blocco di parametri.
++        ; Un'etichetta non e' ammessa come immediato: gli indirizzi sono numeri.
++        addi    x5, x0, 24
++        sd      x5, 0(x0)             ; params[0] = formato
++        addi    x5, x0, 32
++        sd      x5, 8(x0)             ; params[1] = stringa
++        sd      x7, 16(x0)            ; params[2] = valore intero
++        addi    x10, x0, 0
++        addi    x17, x0, 5
++        ecall
++
++        ; Termina il programma.
++        halt
++`;
+diff --git a/src/webapp/index.js b/src/webapp/index.js
+index bf446a9..32dec8f 100644
+--- a/src/webapp/index.js
++++ b/src/webapp/index.js
+@@ -56,6 +56,11 @@ worker.setForwarding = (enabled) => {
+   worker.postMessage({ method: 'setForwarding', enabled });
+ };
+ 
++worker.setIsa = (isa) => {
++  worker.postMessage({ method: 'setIsa', isa });
++  appInsights.trackEvent({name: 'setIsa', properties: {isa}});
++};
++
+ worker.checkSyntax = (code) => {
+   worker.postMessage({ method: 'checksyntax', code });
+ 
+diff --git a/src/webapp/settings/SettingKey.js b/src/webapp/settings/SettingKey.js
+index 9187172..03c64da 100644
+--- a/src/webapp/settings/SettingKey.js
++++ b/src/webapp/settings/SettingKey.js
+@@ -26,6 +26,9 @@ export const SettingKey = Object.freeze({
+   // CPU configuration.
+   FORWARDING: 'forwarding',
+ 
++  // Instruction set: 'mips64' (default) or 'riscv64'.
++  ISA: 'isa',
++
+   // Execution parameters.
+   STEP_STRIDE: 'stepStride',
+   EXECUTION_DELAY_MS: 'executionDelayMs',
+diff --git a/src/webapp/settings/schema.js b/src/webapp/settings/schema.js
+index f10b16e..51eb499 100644
+--- a/src/webapp/settings/schema.js
++++ b/src/webapp/settings/schema.js
+@@ -18,6 +18,9 @@ export const SettingType = Object.freeze({
+ 
+ const ALLOWED_HELP_LANGUAGES = ['en', 'it', 'zh'];
+ 
++// Instruction sets the simulator can run. Mirrors `org.edumips64.core.is.Isa`.
++export const ALLOWED_ISAS = ['mips64', 'riscv64'];
++
+ // Allowed values for the theme mode setting. 'auto' follows the OS
+ // `prefers-color-scheme` media query; the other two force a specific
+ // palette mode.
+@@ -147,6 +150,12 @@ export const SETTINGS_SCHEMA = Object.freeze({
+     // Matches the Java `ConfigStore` default for `ConfigKey.FORWARDING`.
+     default: false,
+   },
++  [SettingKey.ISA]: {
++    type: SettingType.STRING,
++    // Matches the Java `ConfigStore` default for `ConfigKey.ISA`.
++    default: 'mips64',
++    validate: (v) => ALLOWED_ISAS.includes(v),
++  },
+   [SettingKey.STEP_STRIDE]: {
+     type: SettingType.NUMBER,
+     // Matches the legacy `multiStepCount` default that used to live in

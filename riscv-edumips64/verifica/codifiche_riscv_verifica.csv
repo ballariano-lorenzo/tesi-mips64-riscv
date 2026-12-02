@@ -1,0 +1,69 @@
+istruzione (sorgente),codifica EduMIPS64,codifica LLVM 18 (llvm-mc),coincide
+"add x1, x2, x3",0x003100B3,0x003100B3,si
+"sub x4, x5, x6",0x40628233,0x40628233,si
+"and x7, x8, x9",0x009473B3,0x009473B3,si
+"or x10, x11, x12",0x00C5E533,0x00C5E533,si
+"xor x13, x14, x15",0x00F746B3,0x00F746B3,si
+"sll x16, x17, x18",0x01289833,0x01289833,si
+"srl x19, x20, x21",0x015A59B3,0x015A59B3,si
+"sra x22, x23, x24",0x418BDB33,0x418BDB33,si
+"slt x25, x26, x27",0x01BD2CB3,0x01BD2CB3,si
+"sltu x28, x29, x30",0x01EEBE33,0x01EEBE33,si
+"addi x1, x2, -5",0xFFB10093,0xFFB10093,si
+"andi x3, x4, 255",0x0FF27193,0x0FF27193,si
+"ori x5, x6, 2047",0x7FF36293,0x7FF36293,si
+"xori x7, x8, -2048",0x80044393,0x80044393,si
+"slti x9, x10, 7",0x00752493,0x00752493,si
+"sltiu x11, x12, 9",0x00963593,0x00963593,si
+"slli x13, x14, 63",0x03F71693,0x03F71693,si
+"srli x15, x16, 33",0x02185793,0x02185793,si
+"srai x17, x18, 5",0x40595893,0x40595893,si
+"addw x1, x2, x3",0x003100BB,0x003100BB,si
+"subw x4, x5, x6",0x4062823B,0x4062823B,si
+"sllw x7, x8, x9",0x009413BB,0x009413BB,si
+"srlw x10, x11, x12",0x00C5D53B,0x00C5D53B,si
+"sraw x13, x14, x15",0x40F756BB,0x40F756BB,si
+"addiw x16, x17, -9",0xFF78881B,0xFF78881B,si
+"slliw x18, x19, 31",0x01F9991B,0x01F9991B,si
+"srliw x20, x21, 4",0x004ADA1B,0x004ADA1B,si
+"sraiw x22, x23, 7",0x407BDB1B,0x407BDB1B,si
+"mul x1, x2, x3",0x023100B3,0x023100B3,si
+"mulh x4, x5, x6",0x02629233,0x02629233,si
+"mulhsu x7, x8, x9",0x029423B3,0x029423B3,si
+"mulhu x10, x11, x12",0x02C5B533,0x02C5B533,si
+"div x13, x14, x15",0x02F746B3,0x02F746B3,si
+"divu x16, x17, x18",0x0328D833,0x0328D833,si
+"rem x19, x20, x21",0x035A69B3,0x035A69B3,si
+"remu x22, x23, x24",0x038BFB33,0x038BFB33,si
+"mulw x25, x26, x27",0x03BD0CBB,0x03BD0CBB,si
+"divw x28, x29, x30",0x03EECE3B,0x03EECE3B,si
+"divuw x1, x2, x3",0x023150BB,0x023150BB,si
+"remw x4, x5, x6",0x0262E23B,0x0262E23B,si
+"remuw x7, x8, x9",0x029473BB,0x029473BB,si
+"lb x1, 0(x2)",0x00010083,0x00010083,si
+"lh x3, 6(x4)",0x00621183,0x00621183,si
+"lw x5, -4(x6)",0xFFC32283,0xFFC32283,si
+"ld x9, 240(x10)",0x0F053483,0x0F053483,si
+"lbu x11, 1(x12)",0x00164583,0x00164583,si
+"lhu x13, 2(x14)",0x00275683,0x00275683,si
+"lwu x15, 8(x16)",0x00886783,0x00886783,si
+"sb x7, 3(x8)",0x007401A3,0x007401A3,si
+"sh x9, -2(x10)",0xFE951F23,0xFE951F23,si
+"sw x5, -8(x6)",0xFE532C23,0xFE532C23,si
+"sd x9, 240(x10)",0x0E953823,0x0E953823,si
+"lui x1, 0x12345",0x123450B7,0x123450B7,si
+"auipc x2, 1",0x00001117,0x00001117,si
+"lui x3, 0xFFFFF",0xFFFFF1B7,0xFFFFF1B7,si
+"beq x1, x2, L2",0x00208C63,0x00208C63,si
+"bne x1, x2, L1",0xFE209EE3,0xFE209EE3,si
+"blt x3, x4, L2",0x0041C863,0x0041C863,si
+"bge x5, x6, L1",0xFE62DAE3,0xFE62DAE3,si
+"bltu x7, x8, L2",0x0083E463,0x0083E463,si
+"bgeu x9, x10, L1",0xFEA4F6E3,0xFEA4F6E3,si
+"jal x1, L1",0xFE9FF0EF,0xFE9FF0EF,si
+"jal x0, L2",0xFFDFF06F,0xFFDFF06F,si
+"jalr x1, 4(x2)",0x004100E7,0x004100E7,si
+"jalr x0, 0(x1)",0x00008067,0x00008067,si
+ecall,0x00000073,0x00000073,si
+ebreak,0x00100073,0x00100073,si
+fence,0x0FF0000F,0x0FF0000F,si

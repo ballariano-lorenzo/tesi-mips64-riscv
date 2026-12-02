@@ -1,0 +1,3433 @@
+diff -ruN a/src/main/java/org/edumips64/CliRunner.java b/src/main/java/org/edumips64/CliRunner.java
+--- a/src/main/java/org/edumips64/CliRunner.java	2026-11-12 19:54:42.129645095 +0100
++++ b/src/main/java/org/edumips64/CliRunner.java	2026-11-12 19:54:44.333959124 +0100
+@@ -9,7 +9,10 @@
+  */
+ package org.edumips64;
+ 
++import org.edumips64.core.is.Isa;
++import org.edumips64.utils.ConfigKey;
+ import org.edumips64.utils.ConfigStore;
++import org.edumips64.utils.InMemoryConfigStore;
+ import org.edumips64.utils.CurrentLocale;
+ import org.edumips64.utils.cli.Args;
+ import org.edumips64.utils.cli.Cli;
+@@ -32,12 +35,22 @@
+   private final Args args;
+ 
+   public CliRunner(ConfigStore cfg, Args commandLineArgs) {
+-    this.configStore = cfg;
++    // The shell works on a copy of the configuration, so that choices made in a shell session (for
++    // example --isa and the isa command) are not written to the stored preferences shared with the GUI.
++    this.configStore = InMemoryConfigStore.snapshotOf(cfg);
+     this.args = commandLineArgs;
+   }
+ 
+   public void start() {
+     try {
++      if (args.getIsa() != null) {
++        Isa requested = Cli.parseIsa(args.getIsa());
++        if (requested == null) {
++          System.err.println(CurrentLocale.getString("CLI.ISA.UNKNOWN") + " " + args.getIsa());
++          System.exit(2);
++        }
++        configStore.putString(ConfigKey.ISA, requested.getConfigValue());
++      }
+       Cli cli = new Cli(configStore, args.isVerbose());
+       CommandLine commandLine = new CommandLine(cli);
+       installFriendlyExceptionHandlers(commandLine);
+diff -ruN a/src/main/java/org/edumips64/core/is/InstructionBuilder.java b/src/main/java/org/edumips64/core/is/InstructionBuilder.java
+--- a/src/main/java/org/edumips64/core/is/InstructionBuilder.java	2026-11-12 19:54:42.140448189 +0100
++++ b/src/main/java/org/edumips64/core/is/InstructionBuilder.java	2026-11-12 19:54:44.339281166 +0100
+@@ -19,13 +19,107 @@
+   private CacheSimulator cachesim;
+   private ConfigStore config;
+ 
++  // MIPS64 instructions.
+   private Map<String, Supplier<Instruction>> instructionDictionary;
+ 
++  // RISC-V (RV64I) instructions. They are added progressively; the dictionary is separate from the
++  // MIPS64 one because many mnemonics (ADD, ADDI, LUI, BEQ, JAL, LD, SD...) exist in both ISAs with a
++  // different meaning and encoding.
++  private final Map<String, Supplier<Instruction>> riscvDictionary = new java.util.HashMap<>();
++
+   public InstructionBuilder(Memory memory, IOManager iom, CPU cpu, CacheSimulator cachesim, ConfigStore config) {
+     this.cpu = cpu;
+     this.cachesim = cachesim;
+     this.config = config;
+ 
++    // RISC-V RV64I register-register instructions: mnemonic, funct7, funct3, operation.
++    // Unsigned comparisons flip the sign bit and compare as signed values, which is also safe for GWT.
++    // Shifts use the low 6 bits of the shift amount (the Java shift operators do the same on longs).
++    riscvR("ADD", "0000000", "000", (a, b) -> a + b);
++    riscvR("SUB", "0100000", "000", (a, b) -> a - b);
++    riscvR("SLL", "0000000", "001", (a, b) -> a << b);
++    riscvR("SLT", "0000000", "010", (a, b) -> a < b ? 1 : 0);
++    riscvR("SLTU", "0000000", "011", (a, b) -> (a ^ Long.MIN_VALUE) < (b ^ Long.MIN_VALUE) ? 1 : 0);
++    riscvR("XOR", "0000000", "100", (a, b) -> a ^ b);
++    riscvR("SRL", "0000000", "101", (a, b) -> a >>> b);
++    riscvR("SRA", "0100000", "101", (a, b) -> a >> b);
++    riscvR("OR", "0000000", "110", (a, b) -> a | b);
++    riscvR("AND", "0000000", "111", (a, b) -> a & b);
++
++    // RISC-V RV64I register-immediate instructions: mnemonic, funct3, operation. The immediate is
++    // sign-extended to 64 bits (also for ANDI, ORI and XORI).
++    riscvI("ADDI", "000", (a, imm) -> a + imm);
++    riscvI("SLTI", "010", (a, imm) -> a < imm ? 1 : 0);
++    riscvI("SLTIU", "011", (a, imm) -> (a ^ Long.MIN_VALUE) < (imm ^ Long.MIN_VALUE) ? 1 : 0);
++    riscvI("XORI", "100", (a, imm) -> a ^ imm);
++    riscvI("ORI", "110", (a, imm) -> a | imm);
++    riscvI("ANDI", "111", (a, imm) -> a & imm);
++    // Shifts by a constant: the last argument is imm[11:6] (0 for SLLI and SRLI, 010000 for SRAI).
++    riscvShift("SLLI", "001", (a, sh) -> a << sh, 0);
++    riscvShift("SRLI", "101", (a, sh) -> a >>> sh, 0);
++    riscvShift("SRAI", "101", (a, sh) -> a >> sh, 0b010000);
++
++    // RISC-V RV64I 32-bit variants (opcodes OP-32 and OP-IMM-32): the operation is done on the low 32 bits of the
++    // operands and the result is sign-extended to 64 bits. The shift amount has 5 bits.
++    riscvRW("ADDW", "0000000", "000", (a, b) -> (long) (int) (a + b));
++    riscvRW("SUBW", "0100000", "000", (a, b) -> (long) (int) (a - b));
++    riscvRW("SLLW", "0000000", "001", (a, b) -> (long) ((int) a << (int) (b & 31)));
++    riscvRW("SRLW", "0000000", "101", (a, b) -> (long) ((int) a >>> (int) (b & 31)));
++    riscvRW("SRAW", "0100000", "101", (a, b) -> (long) ((int) a >> (int) (b & 31)));
++    riscvIW("ADDIW", "000", (a, imm) -> (long) (int) (a + imm));
++    riscvShiftW("SLLIW", "001", (a, sh) -> (long) ((int) a << (int) sh), 0);
++    riscvShiftW("SRLIW", "101", (a, sh) -> (long) ((int) a >>> (int) sh), 0);
++    riscvShiftW("SRAIW", "101", (a, sh) -> (long) ((int) a >> (int) sh), 0b010000);
++
++    // RISC-V M extension: multiplication and division (funct7 0000001). The result goes in a general register
++    // and a division by zero does not raise an exception. Like the other integer operations, they take one EX cycle.
++    riscvR("MUL", "0000001", "000", (a, b) -> a * b);
++    riscvR("MULH", "0000001", "001", RiscvArithmetic::mulh);
++    riscvR("MULHSU", "0000001", "010", RiscvArithmetic::mulhsu);
++    riscvR("MULHU", "0000001", "011", RiscvArithmetic::mulhu);
++    riscvR("DIV", "0000001", "100", RiscvArithmetic::div);
++    riscvR("DIVU", "0000001", "101", RiscvArithmetic::divu);
++    riscvR("REM", "0000001", "110", RiscvArithmetic::rem);
++    riscvR("REMU", "0000001", "111", RiscvArithmetic::remu);
++    riscvRW("MULW", "0000001", "000", RiscvArithmetic::mulw);
++    riscvRW("DIVW", "0000001", "100", RiscvArithmetic::divw);
++    riscvRW("DIVUW", "0000001", "101", RiscvArithmetic::divuw);
++    riscvRW("REMW", "0000001", "110", RiscvArithmetic::remw);
++    riscvRW("REMUW", "0000001", "111", RiscvArithmetic::remuw);
++
++    // RISC-V RV64I loads and stores: mnemonic, size in bytes, funct3 (loads also say whether unsigned).
++    riscvLoad(memory, "LB", 1, false, "000");
++    riscvLoad(memory, "LH", 2, false, "001");
++    riscvLoad(memory, "LW", 4, false, "010");
++    riscvLoad(memory, "LD", 8, false, "011");
++    riscvLoad(memory, "LBU", 1, true, "100");
++    riscvLoad(memory, "LHU", 2, true, "101");
++    riscvLoad(memory, "LWU", 4, true, "110");
++    riscvStore(memory, "SB", 1, "000");
++    riscvStore(memory, "SH", 2, "001");
++    riscvStore(memory, "SW", 4, "010");
++    riscvStore(memory, "SD", 8, "011");
++
++    // RISC-V RV64I upper immediates, branches and jumps.
++    riscvDictionary.put("LUI", () -> new RiscvUpperImm("LUI", false, "0110111"));
++    riscvDictionary.put("AUIPC", () -> new RiscvUpperImm("AUIPC", true, "0010111"));
++    riscvBranch("BEQ", "000", (a, b) -> a == b);
++    riscvBranch("BNE", "001", (a, b) -> a != b);
++    riscvBranch("BLT", "100", (a, b) -> a < b);
++    riscvBranch("BGE", "101", (a, b) -> a >= b);
++    riscvBranch("BLTU", "110", (a, b) -> (a ^ Long.MIN_VALUE) < (b ^ Long.MIN_VALUE));
++    riscvBranch("BGEU", "111", (a, b) -> (a ^ Long.MIN_VALUE) >= (b ^ Long.MIN_VALUE));
++    riscvDictionary.put("JAL", RiscvJal::new);
++    riscvDictionary.put("JALR", RiscvJalr::new);
++
++    // RISC-V system instructions. ecall offers the services of the simulator (service 0 terminates the program).
++    riscvDictionary.put("ECALL", () -> new RiscvEcall(memory, iom));
++    riscvDictionary.put("EBREAK", RiscvEbreak::new);
++    riscvDictionary.put("FENCE", RiscvFence::new);
++
++    // HALT is kept as a shortcut to terminate the RISC-V programs (equivalent to ecall with a7 = 0).
++    riscvDictionary.put("HALT", HALT::new);
++
+     instructionDictionary = Map.ofEntries(
+       //ALU R-Type 32-bits
+       entry("ADD", ADD::new),
+@@ -185,9 +279,56 @@
+  *         separated by the '|' character
+  */
+   public String getSupportedInstructionString() {
+-    String instructions = String.join("|", instructionDictionary.keySet()) + "|BUBBLE";
++    Map<String, Supplier<Instruction>> dictionary = currentDictionary();
++    String instructions = dictionary.isEmpty() ? "BUBBLE" : String.join("|", dictionary.keySet()) + "|BUBBLE";
+     return instructions.toLowerCase();
+   }
++
++  private void riscvR(String mnemonic, String funct7, String funct3, java.util.function.LongBinaryOperator op) {
++    riscvDictionary.put(mnemonic, () -> new RiscvAluR(mnemonic, funct7, funct3, op));
++  }
++
++  private void riscvI(String mnemonic, String funct3, java.util.function.LongBinaryOperator op) {
++    riscvDictionary.put(mnemonic, () -> new RiscvAluI(mnemonic, funct3, op));
++  }
++
++  private void riscvRW(String mnemonic, String funct7, String funct3, java.util.function.LongBinaryOperator op) {
++    riscvDictionary.put(mnemonic, () -> new RiscvAluR(mnemonic, funct7, funct3, op, "0111011"));
++  }
++
++  private void riscvIW(String mnemonic, String funct3, java.util.function.LongBinaryOperator op) {
++    riscvDictionary.put(mnemonic, () -> new RiscvAluI(mnemonic, funct3, op, "0011011"));
++  }
++
++  private void riscvShiftW(String mnemonic, String funct3, java.util.function.LongBinaryOperator op, int prefix) {
++    riscvDictionary.put(mnemonic, () -> new RiscvAluI(mnemonic, funct3, op, prefix, "0011011", "%R,%R,%U"));
++  }
++
++  private void riscvBranch(String mnemonic, String funct3, RiscvBranch.Condition condition) {
++    riscvDictionary.put(mnemonic, () -> new RiscvBranch(mnemonic, funct3, condition));
++  }
++
++  private void riscvLoad(Memory memory, String mnemonic, int size, boolean unsigned, String funct3) {
++    riscvDictionary.put(mnemonic, () -> new RiscvLoad(memory, mnemonic, size, unsigned, funct3));
++  }
++
++  private void riscvStore(Memory memory, String mnemonic, int size, String funct3) {
++    riscvDictionary.put(mnemonic, () -> new RiscvStore(memory, mnemonic, size, funct3));
++  }
++
++  private void riscvShift(String mnemonic, String funct3, java.util.function.LongBinaryOperator op, int prefix) {
++    riscvDictionary.put(mnemonic, () -> new RiscvAluI(mnemonic, funct3, op, prefix));
++  }
++
++  /** @return the instruction set currently selected in the configuration. */
++  public Isa getIsa() {
++    return Isa.fromConfigValue(config.getString(ConfigKey.ISA));
++  }
++
++  /** @return the dictionary of the instruction set currently selected in the configuration. */
++  private Map<String, Supplier<Instruction>> currentDictionary() {
++    return getIsa() == Isa.RISCV64 ? riscvDictionary : instructionDictionary;
++  }
+   
+   /**
+    * Creates a new instance of an Instruction's subclass, with null parsing-time metadata.
+@@ -211,12 +352,13 @@
+     // underscore takes the place of the dot because classes names cannot contain dots
+     String name = instructionName.replaceAll("\\.", "_");
+   
+-    // If the instruction is not implemented, return null
+-    if (!instructionDictionary.containsKey(name)) {
++    // If the instruction is not implemented in the selected instruction set, return null
++    Map<String, Supplier<Instruction>> dictionary = currentDictionary();
++    if (!dictionary.containsKey(name)) {
+       return null;
+     }
+ 
+-    Instruction instruction = instructionDictionary.get(name).get();
++    Instruction instruction = dictionary.get(name).get();
+ 
+     // Serial number for the instruction being built.
+     int serialNumber = config.getInt(ConfigKey.SERIAL_NUMBER);
+diff -ruN a/src/main/java/org/edumips64/core/is/Isa.java b/src/main/java/org/edumips64/core/is/Isa.java
+--- a/src/main/java/org/edumips64/core/is/Isa.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/Isa.java	2026-11-12 19:54:44.339341053 +0100
+@@ -0,0 +1,39 @@
++package org.edumips64.core.is;
++
++/**
++ * Instruction sets that the simulator can be configured to use.
++ *
++ * The selected ISA is read from the {@code ISA} configuration key: "mips64" (the default) or "riscv64".
++ */
++public enum Isa {
++  MIPS64("mips64"),
++  RISCV64("riscv64");
++
++  private final String configValue;
++
++  Isa(String configValue) {
++    this.configValue = configValue;
++  }
++
++  /** @return the string stored in the configuration for this ISA. */
++  public String getConfigValue() {
++    return configValue;
++  }
++
++  /**
++   * Converts a configuration value into an ISA.
++   *
++   * @param value the value read from the configuration (can be null)
++   * @return the matching ISA, or MIPS64 if the value is null or unknown.
++   */
++  public static Isa fromConfigValue(String value) {
++    if (value != null) {
++      for (Isa isa : values()) {
++        if (isa.configValue.equalsIgnoreCase(value.trim())) {
++          return isa;
++        }
++      }
++    }
++    return MIPS64;
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvAluI.java b/src/main/java/org/edumips64/core/is/RiscvAluI.java
+--- a/src/main/java/org/edumips64/core/is/RiscvAluI.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvAluI.java	2026-11-12 19:54:44.339388292 +0100
+@@ -0,0 +1,86 @@
++/*
++ * RiscvAluI.java
++ *
++ * RISC-V (RV64I) register-immediate integer instructions, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++import java.util.function.LongBinaryOperator;
++import org.edumips64.core.Converter;
++import org.edumips64.core.IrregularStringOfBitsException;
++import org.edumips64.core.IrregularWriteOperationException;
++
++/**
++ * RISC-V register-immediate instructions of the base integer set (RV64I): addi, andi, ori, xori,
++ * slti, sltiu and the shifts by a constant slli, srli and srai.
++ *
++ * The immediate is a 12-bit signed value, sign-extended to 64 bits for every instruction (including
++ * andi, ori and xori, unlike their MIPS64 counterparts). For the shifts it is a 6-bit unsigned shift
++ * amount, and the upper bits of the 12-bit field select between srli and srai.
++ *
++ * Encoding (I-type): imm[11:0] | rs1 | funct3 | rd | opcode (0010011, or 0011011 for the 32-bit variants).
++ */
++public class RiscvAluI extends ALU_IType {
++
++  private final String opcode;
++  private final String funct3;
++  private final LongBinaryOperator operation;
++  private final boolean isShift;
++  /** Value of imm[11:6] for the shifts (0 for slli and srli, 010000 for srai). */
++  private final int shiftPrefix;
++
++  /** Constructor for the instructions with a 12-bit signed immediate. */
++  RiscvAluI(String mnemonic, String funct3, LongBinaryOperator operation) {
++    this(mnemonic, funct3, operation, false, 0, "0010011", "%R,%R,%M");
++  }
++
++  /** Constructor for the shifts by a constant: imm[11:6] is shiftPrefix and imm[5:0] is the amount. */
++  RiscvAluI(String mnemonic, String funct3, LongBinaryOperator operation, int shiftPrefix) {
++    this(mnemonic, funct3, operation, true, shiftPrefix, "0010011", "%R,%R,%N");
++  }
++
++  /** Constructor for the 12-bit immediate instructions of the 32-bit variants (opcode 0011011). */
++  RiscvAluI(String mnemonic, String funct3, LongBinaryOperator operation, String opcode) {
++    this(mnemonic, funct3, operation, false, 0, opcode, "%R,%R,%M");
++  }
++
++  /** Constructor for the 32-bit shifts by a constant: the amount has 5 bits (%U) and the opcode is 0011011. */
++  RiscvAluI(String mnemonic, String funct3, LongBinaryOperator operation, int shiftPrefix, String opcode, String syntax) {
++    this(mnemonic, funct3, operation, true, shiftPrefix, opcode, syntax);
++  }
++
++  private RiscvAluI(String mnemonic, String funct3, LongBinaryOperator operation, boolean isShift, int shiftPrefix, String opcode, String syntax) {
++    this.name = mnemonic;
++    this.funct3 = funct3;
++    this.operation = operation;
++    this.isShift = isShift;
++    this.shiftPrefix = shiftPrefix;
++    this.opcode = opcode;
++    // %M: 12-bit signed immediate. %N: 6-bit unsigned shift amount. %U: 5-bit unsigned shift amount.
++    this.syntax = syntax;
++  }
++
++  @Override
++  public void EX() throws IrregularStringOfBitsException, IrregularWriteOperationException {
++    long rs1 = TR[RS_FIELD].getValue();
++    long immediate = TR[IMM_FIELD].getValue();
++    TR[RT_FIELD].writeDoubleWord(operation.applyAsLong(rs1, immediate));
++
++    if (cpu.isEnableForwarding()) {
++      doWB();
++    }
++  }
++
++  @Override
++  public void pack() throws IrregularStringOfBitsException {
++    // params: RT_FIELD = rd, RS_FIELD = rs1, IMM_FIELD = immediate (field names inherited from ALU_IType).
++    int immediate = params.get(IMM_FIELD);
++    int field = isShift ? ((shiftPrefix << 6) | (immediate & 0x3F)) : immediate;
++    repr.setBits(Converter.intToBin(12, field), 0);
++    repr.setBits(Converter.intToBin(5, params.get(RS_FIELD)), 12);
++    repr.setBits(funct3, 17);
++    repr.setBits(Converter.intToBin(5, params.get(RT_FIELD)), 20);
++    repr.setBits(opcode, 25);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvAluR.java b/src/main/java/org/edumips64/core/is/RiscvAluR.java
+--- a/src/main/java/org/edumips64/core/is/RiscvAluR.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvAluR.java	2026-11-12 19:54:44.343228062 +0100
+@@ -0,0 +1,66 @@
++/*
++ * RiscvAluR.java
++ *
++ * RISC-V (RV64I) register-register integer instructions, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++import java.util.function.LongBinaryOperator;
++import org.edumips64.core.Converter;
++import org.edumips64.core.IrregularStringOfBitsException;
++import org.edumips64.core.IrregularWriteOperationException;
++
++/**
++ * RISC-V register-register instructions of the base integer set (RV64I): add, sub, and, or, xor,
++ * sll, srl, sra, slt and sltu.
++ *
++ * The instruction is described by its mnemonic, its funct7 and funct3 fields and the operation it
++ * computes on the two 64-bit source values. The pipeline behavior (read of the sources in ID,
++ * semaphore on the destination register, write back, forwarding) is inherited from ALU_RType.
++ *
++ * Encoding (R-type): funct7 | rs2 | rs1 | funct3 | rd | opcode (0110011, or 0111011 for the 32-bit variants).
++ * Unlike the MIPS64 instructions, no overflow exception is ever raised.
++ */
++public class RiscvAluR extends ALU_RType {
++
++  private final String opcode;
++  private final String funct7;
++  private final String funct3;
++  private final LongBinaryOperator operation;
++
++  RiscvAluR(String mnemonic, String funct7, String funct3, LongBinaryOperator operation) {
++    this(mnemonic, funct7, funct3, operation, "0110011");
++  }
++
++  /** Constructor with an explicit opcode: 0110011 for the 64-bit operations, 0111011 for the 32-bit ones. */
++  RiscvAluR(String mnemonic, String funct7, String funct3, LongBinaryOperator operation, String opcode) {
++    this.opcode = opcode;
++    this.name = mnemonic;
++    this.funct7 = funct7;
++    this.funct3 = funct3;
++    this.operation = operation;
++  }
++
++  @Override
++  public void EX() throws IrregularStringOfBitsException, IrregularWriteOperationException {
++    long rs1 = TR[RS_FIELD].getValue();
++    long rs2 = TR[RT_FIELD].getValue();
++    TR[RD_FIELD].writeDoubleWord(operation.applyAsLong(rs1, rs2));
++
++    if (cpu.isEnableForwarding()) {
++      doWB();
++    }
++  }
++
++  @Override
++  public void pack() throws IrregularStringOfBitsException {
++    // params: RD_FIELD = rd, RS_FIELD = rs1, RT_FIELD = rs2 (field names inherited from ALU_RType).
++    repr.setBits(funct7, 0);
++    repr.setBits(Converter.intToBin(5, params.get(RT_FIELD)), 7);
++    repr.setBits(Converter.intToBin(5, params.get(RS_FIELD)), 12);
++    repr.setBits(funct3, 17);
++    repr.setBits(Converter.intToBin(5, params.get(RD_FIELD)), 20);
++    repr.setBits(opcode, 25);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvArithmetic.java b/src/main/java/org/edumips64/core/is/RiscvArithmetic.java
+--- a/src/main/java/org/edumips64/core/is/RiscvArithmetic.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvArithmetic.java	2026-11-12 19:54:44.343588401 +0100
+@@ -0,0 +1,137 @@
++/*
++ * RiscvArithmetic.java
++ *
++ * Arithmetic of the RISC-V M extension (multiplication and division), implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++/**
++ * Multiplication and division as the RISC-V M extension defines them.
++ *
++ * Only plain long arithmetic is used (no Math.multiplyHigh or Long.divideUnsigned), so the code can also be
++ * compiled for the web client. Division never raises an exception: dividing by zero gives all ones for the
++ * quotient and the dividend for the remainder, and the overflow of the most negative number divided by -1
++ * gives that number as the quotient and zero as the remainder.
++ */
++final class RiscvArithmetic {
++  private RiscvArithmetic() {}
++
++  private static final long LOW32 = 0xFFFFFFFFL;
++
++  /** The upper 64 bits of the 128-bit product of two unsigned numbers. */
++  static long mulhu(long a, long b) {
++    long a0 = a & LOW32;
++    long a1 = a >>> 32;
++    long b0 = b & LOW32;
++    long b1 = b >>> 32;
++    long p00 = a0 * b0;
++    long p01 = a0 * b1;
++    long p10 = a1 * b0;
++    long p11 = a1 * b1;
++    long middle = (p00 >>> 32) + (p01 & LOW32) + (p10 & LOW32);
++    return p11 + (p01 >>> 32) + (p10 >>> 32) + (middle >>> 32);
++  }
++
++  /** The upper 64 bits of the product of two signed numbers. */
++  static long mulh(long a, long b) {
++    return mulhu(a, b) - (a < 0 ? b : 0) - (b < 0 ? a : 0);
++  }
++
++  /** The upper 64 bits of the product of a signed number and an unsigned one. */
++  static long mulhsu(long a, long b) {
++    return mulhu(a, b) - (a < 0 ? b : 0);
++  }
++
++  static long div(long a, long b) {
++    if (b == 0) {
++      return -1;
++    }
++    if (a == Long.MIN_VALUE && b == -1) {
++      return Long.MIN_VALUE;
++    }
++    return a / b;
++  }
++
++  static long rem(long a, long b) {
++    if (b == 0) {
++      return a;
++    }
++    if (a == Long.MIN_VALUE && b == -1) {
++      return 0;
++    }
++    return a % b;
++  }
++
++  /** Unsigned division of two 64-bit numbers. */
++  static long divu(long a, long b) {
++    if (b == 0) {
++      return -1;
++    }
++    if (b < 0) {
++      // The divisor is at least 2^63: the quotient is 0 or 1.
++      return (a ^ Long.MIN_VALUE) >= (b ^ Long.MIN_VALUE) ? 1 : 0;
++    }
++    if (a >= 0) {
++      return a / b;
++    }
++    long quotient = ((a >>> 1) / b) << 1;
++    long remainder = a - quotient * b;
++    return quotient + ((remainder ^ Long.MIN_VALUE) >= (b ^ Long.MIN_VALUE) ? 1 : 0);
++  }
++
++  static long remu(long a, long b) {
++    if (b == 0) {
++      return a;
++    }
++    return a - divu(a, b) * b;
++  }
++
++  // The "word" variants work on the low 32 bits of the operands and sign-extend the 32-bit result.
++
++  static long mulw(long a, long b) {
++    return (long) (int) (a * b);
++  }
++
++  static long divw(long a, long b) {
++    int x = (int) a;
++    int y = (int) b;
++    if (y == 0) {
++      return -1;
++    }
++    if (x == Integer.MIN_VALUE && y == -1) {
++      return Integer.MIN_VALUE;
++    }
++    return (long) (x / y);
++  }
++
++  static long remw(long a, long b) {
++    int x = (int) a;
++    int y = (int) b;
++    if (y == 0) {
++      return (long) x;
++    }
++    if (x == Integer.MIN_VALUE && y == -1) {
++      return 0;
++    }
++    return (long) (x % y);
++  }
++
++  static long divuw(long a, long b) {
++    long x = a & LOW32;
++    long y = b & LOW32;
++    if (y == 0) {
++      return -1;
++    }
++    return (long) (int) (x / y);
++  }
++
++  static long remuw(long a, long b) {
++    long x = a & LOW32;
++    long y = b & LOW32;
++    if (y == 0) {
++      return (long) (int) a;
++    }
++    return (long) (int) (x % y);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvBranch.java b/src/main/java/org/edumips64/core/is/RiscvBranch.java
+--- a/src/main/java/org/edumips64/core/is/RiscvBranch.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvBranch.java	2026-11-12 19:54:44.347659614 +0100
+@@ -0,0 +1,79 @@
++/*
++ * RiscvBranch.java
++ *
++ * RISC-V (RV64I) conditional branch instructions, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++import org.edumips64.core.Converter;
++import org.edumips64.core.IrregularStringOfBitsException;
++import org.edumips64.core.IrregularWriteOperationException;
++
++/**
++ * RISC-V conditional branches: beq, bne, blt, bge, bltu and bgeu.
++ *
++ * Two registers are compared in the ID stage, as the MIPS64 branches do; if the condition is true the
++ * PC is set to the address of the branch plus the offset (the offset is relative to the branch itself,
++ * unlike MIPS64 where it is relative to the next instruction). The jump is resolved in ID with the
++ * same cost as the MIPS64 branches.
++ *
++ * Encoding (B-type): imm[12|10:5] | rs2 | rs1 | funct3 | imm[4:1|11] | opcode (1100011).
++ */
++public class RiscvBranch extends FlowControl_IType {
++  private static final String OPCODE = "1100011";
++
++  /** The condition evaluated on the two source registers. */
++  interface Condition {
++    boolean holds(long rs1, long rs2);
++  }
++
++  private final String funct3;
++  private final Condition condition;
++
++  RiscvBranch(String mnemonic, String funct3, Condition condition) {
++    this.name = mnemonic;
++    this.funct3 = funct3;
++    this.condition = condition;
++    // %Y: label of a RISC-V branch, converted to an offset relative to the branch (13 signed bits).
++    this.syntax = "%R,%R,%Y";
++  }
++
++  @Override
++  public boolean ID() throws IrregularWriteOperationException, IrregularStringOfBitsException, JumpException {
++    // RAW hazards on the two sources, as in the MIPS64 branches.
++    if (cpu.getRegister(params.get(RS_FIELD)).getWriteSemaphore() > 0 || cpu.getRegister(params.get(RT_FIELD)).getWriteSemaphore() > 0) {
++      return true;
++    }
++
++    if (cpu.isGPRForwardedThisCycle(cpu.getRegister(params.get(RS_FIELD)), cpu.getRegister(params.get(RT_FIELD)))) {
++      return true;
++    }
++
++    long rs1 = cpu.getRegister(params.get(RS_FIELD)).getValue();
++    long rs2 = cpu.getRegister(params.get(RT_FIELD)).getValue();
++
++    if (condition.holds(rs1, rs2)) {
++      // When an instruction is in ID the PC points two instructions after it.
++      long branchAddress = cpu.getPC().getValue() - 8;
++      cpu.getPC().writeDoubleWord(branchAddress + params.get(OFFSET_FIELD));
++      throw new JumpException();
++    }
++
++    return false;
++  }
++
++  @Override
++  public void pack() throws IrregularStringOfBitsException {
++    // params: RS_FIELD = rs1, RT_FIELD = rs2, OFFSET_FIELD = offset in bytes relative to the branch.
++    String imm = Converter.intToBin(13, params.get(OFFSET_FIELD));  // imm[12] ... imm[0]
++    repr.setBits(imm.substring(0, 1), 0);                              // imm[12]
++    repr.setBits(imm.substring(2, 8), 1);                              // imm[10:5]
++    repr.setBits(Converter.intToBin(5, params.get(RT_FIELD)), 7);      // rs2
++    repr.setBits(Converter.intToBin(5, params.get(RS_FIELD)), 12);     // rs1
++    repr.setBits(funct3, 17);
++    repr.setBits(imm.substring(8, 12), 20);                            // imm[4:1]
++    repr.setBits(imm.substring(1, 2), 24);                             // imm[11]
++    repr.setBits(OPCODE, 25);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvEbreak.java b/src/main/java/org/edumips64/core/is/RiscvEbreak.java
+--- a/src/main/java/org/edumips64/core/is/RiscvEbreak.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvEbreak.java	2026-11-12 19:54:44.347712360 +0100
+@@ -0,0 +1,25 @@
++/*
++ * RiscvEbreak.java
++ *
++ * RISC-V (RV64I) ebreak instruction, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++import org.edumips64.core.IrregularStringOfBitsException;
++
++/**
++ * RISC-V ebreak: stops the execution with a break, like the MIPS64 BREAK (it raises the same
++ * exception). Encoding: 0x00100073.
++ */
++public class RiscvEbreak extends BREAK {
++  RiscvEbreak() {
++    this.name = "EBREAK";
++  }
++
++  @Override
++  public void pack() throws IrregularStringOfBitsException {
++    repr.setBits("000000000001", 0);
++    repr.setBits("1110011", 25);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvEcall.java b/src/main/java/org/edumips64/core/is/RiscvEcall.java
+--- a/src/main/java/org/edumips64/core/is/RiscvEcall.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvEcall.java	2026-11-12 19:54:44.347765812 +0100
+@@ -0,0 +1,66 @@
++/*
++ * RiscvEcall.java
++ *
++ * RISC-V (RV64I) ecall instruction, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++import org.edumips64.core.Converter;
++import org.edumips64.core.IOManager;
++import org.edumips64.core.IrregularStringOfBitsException;
++import org.edumips64.core.IrregularWriteOperationException;
++import org.edumips64.core.Memory;
++import org.edumips64.core.Register;
++import org.edumips64.core.fpu.FPInvalidOperationException;
++
++/**
++ * RISC-V ecall: requests a service of the simulator, the same services that the MIPS64 SYSCALL
++ * offers (0 exit, 1 open, 2 close, 3 read, 4 write, 5 printf).
++ *
++ * ecall has no operand. The service number is read from a7 (x17) and the address of the block of
++ * parameters from a0 (x10); the result of the service is returned in a0. The execution is the one of
++ * SYSCALL, which this class extends: only the registers and the encoding change.
++ *
++ * Encoding: 0x00000073 (opcode 1110011, all the other fields zero).
++ */
++public class RiscvEcall extends SYSCALL {
++  private static final int A0 = 10;
++  private static final int A7 = 17;
++
++  RiscvEcall(Memory memory, IOManager iom) {
++    super(memory, iom);
++    this.name = "ECALL";
++    this.syntax = "";
++    this.paramCount = 0;
++    this.addressRegister = A0;
++    this.resultRegister = A0;
++  }
++
++  @Override
++  public void IF() {
++    // SYSCALL reads the service number from its operand here; ecall has none, a7 is read in ID.
++    try {
++      cachesim.IF(Converter.binToHex(Converter.intToBin(64, cpu.getLastPC().getValue())));
++    } catch (IrregularStringOfBitsException e) {
++      e.printStackTrace();
++    }
++  }
++
++  @Override
++  public boolean ID() throws IrregularWriteOperationException, IrregularStringOfBitsException, TwosComplementSumException, JumpException, BreakException, WAWException, FPInvalidOperationException, StoppingException {
++    // The service number comes from a7, which can still be written by a previous instruction.
++    Register a7 = cpu.getRegister(A7);
++    if (a7.getWriteSemaphore() > 0 || cpu.isGPRForwardedThisCycle(a7)) {
++      return true;
++    }
++
++    syscall_n = (int) a7.getValue();
++    return super.ID();
++  }
++
++  @Override
++  public void pack() throws IrregularStringOfBitsException {
++    repr.setBits("1110011", 25);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvFence.java b/src/main/java/org/edumips64/core/is/RiscvFence.java
+--- a/src/main/java/org/edumips64/core/is/RiscvFence.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvFence.java	2026-11-12 19:54:44.347817386 +0100
+@@ -0,0 +1,25 @@
++/*
++ * RiscvFence.java
++ *
++ * RISC-V (RV64I) fence instruction, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++import org.edumips64.core.IrregularStringOfBitsException;
++
++/**
++ * RISC-V fence: orders memory accesses between harts and devices. The simulator has a single
++ * processor and a memory that is always consistent, so fence does nothing, like a NOP. Only the form
++ * without operands is accepted; it is encoded as fence iorw, iorw (0x0FF0000F).
++ */
++public class RiscvFence extends NOP {
++  RiscvFence() {
++    this.name = "FENCE";
++  }
++
++  @Override
++  public void pack() throws IrregularStringOfBitsException {
++    repr.setBits("00001111111100000000000000001111", 0);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvJal.java b/src/main/java/org/edumips64/core/is/RiscvJal.java
+--- a/src/main/java/org/edumips64/core/is/RiscvJal.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvJal.java	2026-11-12 19:54:44.347868710 +0100
+@@ -0,0 +1,78 @@
++/*
++ * RiscvJal.java
++ *
++ * RISC-V (RV64I) jal instruction, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++import org.edumips64.core.Converter;
++import org.edumips64.core.IrregularStringOfBitsException;
++import org.edumips64.core.IrregularWriteOperationException;
++
++/**
++ * RISC-V jal: jump to a label and save the address of the next instruction in a register.
++ *
++ * The offset is relative to the jal itself (21 signed bits). If the destination register is x0 no
++ * link is saved and the register is not locked. The jump is resolved in ID.
++ *
++ * Encoding (J-type): imm[20|10:1|11|19:12] | rd | opcode (1101111).
++ */
++public class RiscvJal extends FlowControl_JType {
++  private static final String OPCODE = "1101111";
++  private static final int RD_FIELD = 0;
++  private static final int OFFSET_FIELD = 1;
++  private static final int LINK_REGISTER = 0;
++
++  RiscvJal() {
++    this.name = "JAL";
++    // %Z: label of a RISC-V jump, converted to an offset relative to the jump (21 signed bits).
++    this.syntax = "%R,%Z";
++    this.paramCount = 2;
++  }
++
++  @Override
++  public boolean ID() throws IrregularWriteOperationException, IrregularStringOfBitsException, JumpException {
++    int rd = params.get(RD_FIELD);
++    long jumpAddress = cpu.getPC().getValue() - 8;
++
++    if (rd != 0) {
++      cpu.getRegister(rd).incrWriteSemaphore();
++      TR[LINK_REGISTER].writeDoubleWord(cpu.getPC().getValue() - 4);  // address of the next instruction
++    }
++
++    cpu.getPC().writeDoubleWord(jumpAddress + params.get(OFFSET_FIELD));
++
++    if (cpu.isEnableForwarding()) {
++      doWB();
++    }
++
++    throw new JumpException();
++  }
++
++  @Override
++  public void WB() throws IrregularStringOfBitsException {
++    if (!cpu.isEnableForwarding()) {
++      doWB();
++    }
++  }
++
++  public void doWB() throws IrregularStringOfBitsException {
++    int rd = params.get(RD_FIELD);
++    if (rd != 0) {
++      cpu.getRegister(rd).setBits(TR[LINK_REGISTER].getBinString(), 0);
++      cpu.getRegister(rd).decrWriteSemaphore();
++    }
++  }
++
++  @Override
++  public void pack() throws IrregularStringOfBitsException {
++    String imm = Converter.intToBin(21, params.get(OFFSET_FIELD));  // imm[20] ... imm[0]
++    repr.setBits(imm.substring(0, 1), 0);                              // imm[20]
++    repr.setBits(imm.substring(10, 20), 1);                            // imm[10:1]
++    repr.setBits(imm.substring(9, 10), 11);                            // imm[11]
++    repr.setBits(imm.substring(1, 9), 12);                             // imm[19:12]
++    repr.setBits(Converter.intToBin(5, params.get(RD_FIELD)), 20);
++    repr.setBits(OPCODE, 25);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvJalr.java b/src/main/java/org/edumips64/core/is/RiscvJalr.java
+--- a/src/main/java/org/edumips64/core/is/RiscvJalr.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvJalr.java	2026-11-12 19:54:44.347923820 +0100
+@@ -0,0 +1,86 @@
++/*
++ * RiscvJalr.java
++ *
++ * RISC-V (RV64I) jalr instruction, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++import org.edumips64.core.Converter;
++import org.edumips64.core.IrregularStringOfBitsException;
++import org.edumips64.core.IrregularWriteOperationException;
++
++/**
++ * RISC-V jalr: jump to the address given by a register plus a 12-bit offset (with the lowest bit
++ * cleared) and save the address of the next instruction in a destination register.
++ *
++ * If the destination register is x0 no link is saved. The jump is resolved in ID, so the base
++ * register is read there, as in the MIPS64 JR and JALR.
++ *
++ * Encoding (I-type): imm[11:0] | rs1 | funct3 (000) | rd | opcode (1100111).
++ */
++public class RiscvJalr extends FlowControl_RType {
++  private static final String OPCODE = "1100111";
++  private static final int RD_FIELD = 0;
++  private static final int OFFSET_FIELD = 1;
++  private static final int BASE_FIELD = 2;
++  private static final int LINK_REGISTER = 0;
++
++  RiscvJalr() {
++    this.name = "JALR";
++    // rd, offset(rs1): the offset is a %Q, 12 signed bits.
++    this.syntax = "%R,%Q(%R)";
++    this.paramCount = 3;
++  }
++
++  @Override
++  public boolean ID() throws IrregularWriteOperationException, IrregularStringOfBitsException, JumpException {
++    if (cpu.getRegister(params.get(BASE_FIELD)).getWriteSemaphore() > 0) {
++      return true;
++    }
++
++    if (cpu.isGPRForwardedThisCycle(cpu.getRegister(params.get(BASE_FIELD)))) {
++      return true;
++    }
++
++    int rd = params.get(RD_FIELD);
++    long target = (cpu.getRegister(params.get(BASE_FIELD)).getValue() + params.get(OFFSET_FIELD)) & ~1L;
++
++    if (rd != 0) {
++      cpu.getRegister(rd).incrWriteSemaphore();
++      TR[LINK_REGISTER].writeDoubleWord(cpu.getPC().getValue() - 4);  // address of the next instruction
++    }
++
++    cpu.getPC().writeDoubleWord(target);
++
++    if (cpu.isEnableForwarding()) {
++      doWB();
++    }
++
++    throw new JumpException();
++  }
++
++  @Override
++  public void WB() throws IrregularStringOfBitsException {
++    if (!cpu.isEnableForwarding()) {
++      doWB();
++    }
++  }
++
++  public void doWB() throws IrregularStringOfBitsException {
++    int rd = params.get(RD_FIELD);
++    if (rd != 0) {
++      cpu.getRegister(rd).setBits(TR[LINK_REGISTER].getBinString(), 0);
++      cpu.getRegister(rd).decrWriteSemaphore();
++    }
++  }
++
++  @Override
++  public void pack() throws IrregularStringOfBitsException {
++    repr.setBits(Converter.intToBin(12, params.get(OFFSET_FIELD)), 0);
++    repr.setBits(Converter.intToBin(5, params.get(BASE_FIELD)), 12);
++    repr.setBits("000", 17);
++    repr.setBits(Converter.intToBin(5, params.get(RD_FIELD)), 20);
++    repr.setBits(OPCODE, 25);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvLoad.java b/src/main/java/org/edumips64/core/is/RiscvLoad.java
+--- a/src/main/java/org/edumips64/core/is/RiscvLoad.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvLoad.java	2026-11-12 19:54:44.347975750 +0100
+@@ -0,0 +1,84 @@
++/*
++ * RiscvLoad.java
++ *
++ * RISC-V (RV64I) load instructions, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++import org.edumips64.core.Converter;
++import org.edumips64.core.IrregularStringOfBitsException;
++import org.edumips64.core.IrregularWriteOperationException;
++import org.edumips64.core.Memory;
++import org.edumips64.core.MemoryElementNotFoundException;
++import org.edumips64.core.NotAlignException;
++
++/**
++ * RISC-V load instructions: lb, lh, lw, ld, lbu, lhu, lwu.
++ *
++ * The address is the sum of a base register and a 12-bit signed offset. The pipeline behavior
++ * (address computed in ID, access in MEM, write back, forwarding) and the alignment check are
++ * inherited from Loading. The memory of the simulator is little-endian, as RISC-V requires, so the
++ * byte, halfword and word accesses need no adaptation.
++ *
++ * Encoding (I-type): imm[11:0] | rs1 | funct3 | rd | opcode (0000011).
++ */
++public class RiscvLoad extends Loading {
++  private static final String OPCODE = "0000011";
++
++  private final String funct3;
++  private final int size;
++  private final boolean unsigned;
++
++  RiscvLoad(Memory memory, String mnemonic, int size, boolean unsigned, String funct3) {
++    super(memory);
++    this.name = mnemonic;
++    this.size = size;
++    this.unsigned = unsigned;
++    this.funct3 = funct3;
++    this.memoryOpSize = (byte) size;
++    // %Q: 12-bit signed offset (RISC-V load and store instructions).
++    this.syntax = "%R,%Q(%R)";
++  }
++
++  @Override
++  public void doMEM() throws IrregularStringOfBitsException, NotAlignException, MemoryElementNotFoundException, AddressErrorException, IrregularWriteOperationException {
++    int offset = (int) (address % 8);
++    switch (size) {
++      case 1:
++        if (unsigned) {
++          TR[LMD_REGISTER].writeByteUnsigned(memEl.readByteUnsigned(offset));
++        } else {
++          TR[LMD_REGISTER].writeByte(memEl.readByte(offset));
++        }
++        break;
++      case 2:
++        if (unsigned) {
++          TR[LMD_REGISTER].writeHalfUnsigned(memEl.readHalfUnsigned(offset));
++        } else {
++          TR[LMD_REGISTER].writeHalf(memEl.readHalf(offset));
++        }
++        break;
++      case 4:
++        if (unsigned) {
++          TR[LMD_REGISTER].writeWordUnsigned(memEl.readWordUnsigned(offset));
++        } else {
++          TR[LMD_REGISTER].writeWord(memEl.readWord(offset));
++        }
++        break;
++      default:
++        TR[LMD_REGISTER].setBits(memEl.getBinString(), 0);
++        break;
++    }
++  }
++
++  @Override
++  public void pack() throws IrregularStringOfBitsException {
++    // params: RT_FIELD = rd, OFFSET_FIELD = offset, BASE_FIELD = rs1 (names inherited from LDSTInstructions).
++    repr.setBits(Converter.intToBin(12, params.get(OFFSET_FIELD)), 0);
++    repr.setBits(Converter.intToBin(5, params.get(BASE_FIELD)), 12);
++    repr.setBits(funct3, 17);
++    repr.setBits(Converter.intToBin(5, params.get(RT_FIELD)), 20);
++    repr.setBits(OPCODE, 25);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvStore.java b/src/main/java/org/edumips64/core/is/RiscvStore.java
+--- a/src/main/java/org/edumips64/core/is/RiscvStore.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvStore.java	2026-11-12 19:54:44.348028407 +0100
+@@ -0,0 +1,71 @@
++/*
++ * RiscvStore.java
++ *
++ * RISC-V (RV64I) store instructions, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++import org.edumips64.core.Converter;
++import org.edumips64.core.IrregularStringOfBitsException;
++import org.edumips64.core.IrregularWriteOperationException;
++import org.edumips64.core.Memory;
++import org.edumips64.core.MemoryElementNotFoundException;
++import org.edumips64.core.NotAlignException;
++
++/**
++ * RISC-V store instructions: sb, sh, sw, sd.
++ *
++ * The address is the sum of a base register and a 12-bit signed offset. The value to store is read
++ * from the first register operand. The pipeline behavior and the alignment check are inherited from
++ * Storing; the memory is little-endian, as RISC-V requires.
++ *
++ * Encoding (S-type): imm[11:5] | rs2 | rs1 | funct3 | imm[4:0] | opcode (0100011).
++ */
++public class RiscvStore extends Storing {
++  private static final String OPCODE = "0100011";
++
++  private final String funct3;
++  private final int size;
++
++  RiscvStore(Memory memory, String mnemonic, int size, String funct3) {
++    super(memory);
++    this.name = mnemonic;
++    this.size = size;
++    this.funct3 = funct3;
++    this.memoryOpSize = (byte) size;
++    // %Q: 12-bit signed offset (RISC-V load and store instructions).
++    this.syntax = "%R,%Q(%R)";
++  }
++
++  @Override
++  public void doMEM() throws IrregularStringOfBitsException, MemoryElementNotFoundException, NotAlignException, AddressErrorException, IrregularWriteOperationException {
++    int offset = (int) (address % 8);
++    switch (size) {
++      case 1:
++        memEl.writeByte(TR[RT_FIELD].readByte(0), offset);
++        break;
++      case 2:
++        memEl.writeHalf(TR[RT_FIELD].readHalf(0), offset);
++        break;
++      case 4:
++        memEl.writeWord(TR[RT_FIELD].readWord(0), offset);
++        break;
++      default:
++        memEl.setBits(TR[RT_FIELD].getBinString(), 0);
++        break;
++    }
++  }
++
++  @Override
++  public void pack() throws IrregularStringOfBitsException {
++    // params: RT_FIELD = rs2 (value to store), OFFSET_FIELD = offset, BASE_FIELD = rs1.
++    String imm = Converter.intToBin(12, params.get(OFFSET_FIELD));
++    repr.setBits(imm.substring(0, 7), 0);
++    repr.setBits(Converter.intToBin(5, params.get(RT_FIELD)), 7);
++    repr.setBits(Converter.intToBin(5, params.get(BASE_FIELD)), 12);
++    repr.setBits(funct3, 17);
++    repr.setBits(imm.substring(7, 12), 20);
++    repr.setBits(OPCODE, 25);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/RiscvUpperImm.java b/src/main/java/org/edumips64/core/is/RiscvUpperImm.java
+--- a/src/main/java/org/edumips64/core/is/RiscvUpperImm.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/is/RiscvUpperImm.java	2026-11-12 19:54:44.348080582 +0100
+@@ -0,0 +1,66 @@
++/*
++ * RiscvUpperImm.java
++ *
++ * RISC-V (RV64I) lui and auipc instructions, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.is;
++
++import org.edumips64.core.Converter;
++import org.edumips64.core.IrregularStringOfBitsException;
++import org.edumips64.core.IrregularWriteOperationException;
++
++/**
++ * RISC-V lui and auipc instructions.
++ *
++ * Both take a 20-bit immediate that is placed in bits 31:12 of the result; the result is then sign
++ * extended to 64 bits. lui writes it as it is, auipc adds it to the address of the instruction itself.
++ *
++ * Encoding (U-type): imm[31:12] | rd | opcode (0110111 for lui, 0010111 for auipc).
++ */
++public class RiscvUpperImm extends ALU_IType {
++  private final boolean relativeToPc;
++  private final String opcode;
++
++  RiscvUpperImm(String mnemonic, boolean relativeToPc, String opcode) {
++    this.name = mnemonic;
++    this.relativeToPc = relativeToPc;
++    this.opcode = opcode;
++    this.IMM_FIELD = 1;
++    // %V: 20-bit immediate.
++    this.syntax = "%R,%V";
++  }
++
++  @Override
++  public boolean ID() throws IrregularWriteOperationException, IrregularStringOfBitsException {
++    // Lock the destination register.
++    cpu.getRegister(params.get(RT_FIELD)).incrWriteSemaphore();
++
++    // The immediate goes in bits 31:12; casting to int extends the sign of bit 31 to 64 bits.
++    long value = (long) ((int) ((params.get(IMM_FIELD) & 0xFFFFF) << 12));
++
++    if (relativeToPc) {
++      // When an instruction is in ID the PC points two instructions after it.
++      value += cpu.getPC().getValue() - 8;
++    }
++
++    TR[IMM_FIELD].writeDoubleWord(value);
++    return false;
++  }
++
++  @Override
++  public void EX() throws IrregularStringOfBitsException, IrregularWriteOperationException {
++    TR[RT_FIELD].writeDoubleWord(TR[IMM_FIELD].getValue());
++
++    if (cpu.isEnableForwarding()) {
++      doWB();
++    }
++  }
++
++  @Override
++  public void pack() throws IrregularStringOfBitsException {
++    repr.setBits(Converter.positiveIntToBin(20, params.get(IMM_FIELD) & 0xFFFFF), 0);
++    repr.setBits(Converter.intToBin(5, params.get(RT_FIELD)), 20);
++    repr.setBits(opcode, 25);
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/is/SYSCALL.java b/src/main/java/org/edumips64/core/is/SYSCALL.java
+--- a/src/main/java/org/edumips64/core/is/SYSCALL.java	2026-11-12 19:54:42.140813037 +0100
++++ b/src/main/java/org/edumips64/core/is/SYSCALL.java	2026-11-12 19:54:44.348134734 +0100
+@@ -42,12 +42,17 @@
+ 
+   private String OPCODE_VALUE = "000000";
+   private String FINAL_VALUE = "001100";
+-  private int syscall_n;
+-  private int return_value;
+-  private long address;
+-
+-  private IOManager iom;
+-  private Memory memory;
++  protected int syscall_n;
++  protected int return_value;
++  protected long address;
++
++  protected IOManager iom;
++  protected Memory memory;
++
++  // Registers used to receive the address of the parameters and to return the result: R14 and R1 for
++  // SYSCALL, a0 for the RISC-V ecall.
++  protected int addressRegister = 14;
++  protected int resultRegister = 1;
+ 
+   SYSCALL(Memory memory, IOManager iom) {
+     this.syntax = "%U";
+@@ -72,13 +77,13 @@
+     if (syscall_n == 0) {
+       throw new StoppingException();
+     } else if ((syscall_n > 0) && (syscall_n <= 5)) {
+-      Register r14 = cpu.getRegister(14);
++      Register r14 = cpu.getRegister(addressRegister);
+ 
+       if (r14.getWriteSemaphore() > 0) {
+         return true;
+       }
+ 
+-      Register r1 = cpu.getRegister(1);
++      Register r1 = cpu.getRegister(resultRegister);
+ 
+       // In WB, R1 <- Return value
+       r1.incrWriteSemaphore();
+@@ -339,7 +344,7 @@
+       throw new HaltException();
+     } else if (syscall_n > 0 && syscall_n <= 5) {
+       logger.info("SYSCALL (" + this.hashCode() + "): setting R1 to " + return_value);
+-      Register r1 = cpu.getRegister(1);
++      Register r1 = cpu.getRegister(resultRegister);
+       logger.info("SYSCALL (" + this.hashCode() + "): got R1");
+       r1.setBits(Converter.intToBin(64, return_value), 0);
+       logger.info("SYSCALL (" + this.hashCode() + "): set R1 to " + return_value);
+diff -ruN a/src/main/java/org/edumips64/core/parser/Parser.java b/src/main/java/org/edumips64/core/parser/Parser.java
+--- a/src/main/java/org/edumips64/core/parser/Parser.java	2026-11-12 19:54:42.134195439 +0100
++++ b/src/main/java/org/edumips64/core/parser/Parser.java	2026-11-12 19:54:44.336805085 +0100
+@@ -47,6 +47,7 @@
+ import org.edumips64.core.fpu.FPUnderflowException;
+ import org.edumips64.core.is.Instruction;
+ import org.edumips64.core.is.InstructionBuilder;
++import org.edumips64.core.is.Isa;
+ import org.edumips64.core.is.ParsedInstructionMetadata;
+ import org.edumips64.utils.io.FileUtils;
+ import org.edumips64.utils.io.ReadException;
+@@ -66,6 +67,8 @@
+   int instrCount;
+   String line;
+   boolean isBranch = false;
++  // 0 for MIPS64 jumps and branches, 1 for the RISC-V branches (%Y), 2 for the RISC-V jal (%Z).
++  int riscvKind = 0;
+ }
+ 
+ public class Parser {
+@@ -224,9 +227,20 @@
+   }
+ 
+   public void doParsing(String code) throws ParserMultiException {
++    // The RISC-V pseudo-instructions are replaced by real instructions before the analysis. rowMap links the rows
++    // of the expanded code to those of the original one, so that errors and warnings point to the right line.
++    int[] rowMap = null;
++    if (instructionBuilder.getIsa() == Isa.RISCV64) {
++      RiscvPseudoInstructions.Result expansion = RiscvPseudoInstructions.expand(code);
++      code = expansion.code;
++      rowMap = expansion.rowMap;
++    }
++
+     boolean isFirstOutOfInstructionMemory = true;
+     boolean isFirstOutOfMemory = true;
+     boolean halt = false;
++    // True if a RISC-V program contains an ecall: it can terminate the program with service 0.
++    boolean ecallSeen = false;
+     int row = 0;
+     int instrCount = -4;    // Hack fituso by Andrea
+     errors = new ParserMultiException();
+@@ -498,6 +512,10 @@
+                 halt = true;
+               }
+ 
++              if (instructionBuilder.getIsa() == Isa.RISCV64 && temp.contains("ECALL")) {
++                ecallSeen = true;
++              }
++
+               //timmy
+               for (int timmy = 0; timmy < deprecateInstruction.length; timmy++) {
+                 if (deprecateInstruction[timmy].toUpperCase().equals(line.substring(column, end).toUpperCase())) {
+@@ -652,12 +670,97 @@
+                         column = line.length();
+                         continue;
+                       }
++                    // %M: 12-bit signed immediate (RISC-V instructions).
++                    } else if (type == 'M') {
++                      long immediateValue = 0;
++                      String errorMessage = "";
++
++                      try {
++                        immediateValue = Converter.parseImmediate(paramValue);
++                      } catch (NumberFormatException e) {
++                        errorMessage = "INVALIDIMMEDIATE";
++                      }
++
++                      // Like %I: an hexadecimal or binary value in the upper half of the unsigned range is negative,
++                      // for example 0xfff is -1.
++                      if (errorMessage.isEmpty() && (Converter.isHexNumber(paramValue) || Converter.isBinNumber(paramValue))) {
++                        if (immediateValue >= 2048 && immediateValue <= 4095) {
++                          immediateValue -= 4096;
++                        } else if (immediateValue > 4095) {
++                          errorMessage = "IMMEDIATE12_TOO_LARGE";
++                        }
++                      }
++
++                      if (errorMessage.isEmpty() && (immediateValue < -2048 || immediateValue > 2047)) {
++                        errorMessage = "IMMEDIATE12_TOO_LARGE";
++                        immediateValue = 0;
++                      }
++
++                      // Casting to int is safe because the value is between -2048 and 2047 (or 0 on errors).
++                      tmpInst.getParams().add((int) immediateValue);
++                      if (!errorMessage.isEmpty()) {
++                        errors.addError(errorMessage, row, line.indexOf(paramValue) + 1, line);
++                        column = line.length();
++                        continue;
++                      }
++                      paramStart = paramEnd + 1;
++                    // %V: 20-bit immediate (RISC-V lui and auipc): from -524288 to 1048575.
++                    } else if (type == 'V') {
++                      long immediateValue = 0;
++                      String errorMessage = "";
++
++                      try {
++                        immediateValue = Converter.parseImmediate(paramValue);
++                      } catch (NumberFormatException e) {
++                        errorMessage = "INVALIDIMMEDIATE";
++                      }
++
++                      if (errorMessage.isEmpty() && (immediateValue < -524288 || immediateValue > 1048575)) {
++                        errorMessage = "IMMEDIATE20_TOO_LARGE";
++                        immediateValue = 0;
++                      }
++
++                      tmpInst.getParams().add((int) immediateValue);
++                      if (!errorMessage.isEmpty()) {
++                        errors.addError(errorMessage, row, line.indexOf(paramValue) + 1, line);
++                        column = line.length();
++                        continue;
++                      }
++                      paramStart = paramEnd + 1;
++                    // %Y: label of a RISC-V branch, converted to an offset relative to the branch (13 signed bits).
++                    // %Z: label of a RISC-V jal, converted to an offset relative to the jump (21 signed bits).
++                    } else if (type == 'Y' || type == 'Z') {
++                      Integer labelAddr = symTab.getInstructionAddress(paramValue.trim());
++
++                      if (labelAddr != null) {
++                        int offset = labelAddr - instrCount;
++                        long limit = type == 'Y' ? 4096 : 1048576;
++                        if (offset < -limit || offset >= limit) {
++                          errors.addError(type == 'Y' ? "RISCV_BRANCH_TOO_FAR" : "RISCV_JUMP_TOO_FAR", row, line.indexOf(paramValue) + 1, line);
++                          column = line.length();
++                          tmpInst.getParams().add(0);
++                          continue;
++                        }
++                        tmpInst.getParams().add(offset);
++                      } else {
++                        VoidJump tmpVoid = new VoidJump();
++                        tmpVoid.instr = tmpInst;
++                        tmpVoid.row = row;
++                        tmpVoid.line = line;
++                        tmpVoid.column = paramStart;
++                        tmpVoid.label = paramValue;
++                        tmpVoid.instrCount = instrCount;
++                        tmpVoid.riscvKind = type == 'Y' ? 1 : 2;
++                        voidJumps.add(tmpVoid);
++                        doPack = false;
++                      }
+                     // %U: 5-bit unsigned immediate.
+                     // %C: 3-bit unsigned immediate.
+-                    } else if (type == 'U' || type == 'C') {
+-                      // The code for %U and %C is the same, only the upper bound changes (and the overflow error message).
+-                      long maxValue = type == 'U' ? 31 : 7;
+-                      String overflowErrorMessage = type == 'U' ? "5BIT_IMMEDIATE_TOO_LARGE" : "3BIT_IMMEDIATE_TOO_LARGE";
++                    // %N: 6-bit unsigned immediate (shift amount of the 64-bit RISC-V shifts).
++                    } else if (type == 'U' || type == 'C' || type == 'N') {
++                      // The code for %U, %C and %N is the same, only the upper bound changes (and the overflow error message).
++                      long maxValue = type == 'U' ? 31 : (type == 'C' ? 7 : 63);
++                      String overflowErrorMessage = type == 'U' ? "5BIT_IMMEDIATE_TOO_LARGE" : (type == 'C' ? "3BIT_IMMEDIATE_TOO_LARGE" : "6BIT_IMMEDIATE_TOO_LARGE");
+ 
+                       long immediateValue = 0;
+                       String errorMessage = ""; // Will be populated with the error message string if there's an error.
+@@ -682,7 +785,7 @@
+                         continue;
+                       }
+                     // %L: Memory Label.
+-                    } else if (type == 'L') {
++                    } else if (type == 'L' || type == 'Q') {
+                       try {
+                         String trimmed = paramValue.trim();
+ 
+@@ -703,8 +806,11 @@
+                             continue;
+                           }
+ 
+-                          if (tmpLong < Memory.MIN_OFFSET_BYTES || tmpLong > Memory.MAX_OFFSET_BYTES) {
+-                            errors.addError("LABELADDRESSINVALID", row, line.indexOf(paramValue) + 1, line);
++                          // %L has a 16-bit signed offset (MIPS64), %Q a 12-bit signed one (RISC-V).
++                          long minOffset = type == 'Q' ? -2048 : Memory.MIN_OFFSET_BYTES;
++                          long maxOffset = type == 'Q' ? 2047 : Memory.MAX_OFFSET_BYTES;
++                          if (tmpLong < minOffset || tmpLong > maxOffset) {
++                            errors.addError(type == 'Q' ? "IMMEDIATE12_TOO_LARGE" : "LABELADDRESSINVALID", row, line.indexOf(paramValue) + 1, line);
+                             column = line.length();
+                             paramStart = paramEnd + 1;
+                             tmpInst.getParams().add(0);
+@@ -726,6 +832,15 @@
+                             continue;
+                           }
+ 
++                          // The offset of the RISC-V instructions must fit in 12 signed bits also when it comes from a label.
++                          if (type == 'Q' && (tmpLong < -2048 || tmpLong > 2047)) {
++                            errors.addError("IMMEDIATE12_TOO_LARGE", row, line.indexOf(paramValue) + 1, line);
++                            column = line.length();
++                            paramStart = paramEnd + 1;
++                            tmpInst.getParams().add(0);
++                            continue;
++                          }
++
+                           tmpInst.getParams().add((int) tmpLong);
+                         }
+ 
+@@ -880,6 +995,16 @@
+           labelAddr -= jump.instrCount + 4;
+         }
+ 
++        if (jump.riscvKind != 0) {
++          // RISC-V: the offset is relative to the branch or jump itself and has a limited range.
++          labelAddr -= jump.instrCount;
++          long limit = jump.riscvKind == 1 ? 4096 : 1048576;
++          if (labelAddr < -limit || labelAddr >= limit) {
++            errors.addError(jump.riscvKind == 1 ? "RISCV_BRANCH_TOO_FAR" : "RISCV_JUMP_TOO_FAR", jump.row, jump.column, jump.line);
++            continue;
++          }
++        }
++
+         jump.instr.getParams().add(labelAddr);
+ 
+         try {
+@@ -894,14 +1019,23 @@
+     }
+ 
+     if (!halt) { //if Halt is not present in code
+-      errors.addWarning("HALT_NOT_PRESENT", row, 0, "");
++      // In RISC-V mode the program can terminate with an ecall (service 0), so the warning is not needed
++      // then; the instruction added at the end is a HALT, because SYSCALL does not exist in that mode.
++      boolean riscvMode = instructionBuilder.getIsa() == Isa.RISCV64;
++      if (!(riscvMode && ecallSeen)) {
++        errors.addWarning("HALT_NOT_PRESENT", row, 0, "");
++      }
+ 
+       try {
+         logger.warning("No terminating instruction detected, adding one.");
+         ParsedInstructionMetadata meta = new ParsedInstructionMetadata(row, instrCount+4);
+-        Instruction tmpInst = instructionBuilder.buildInstruction("SYSCALL", meta);
+-        tmpInst.getParams().add(0);
+-        tmpInst.setFullName("SYSCALL 0");
++        Instruction tmpInst = instructionBuilder.buildInstruction(riscvMode ? "HALT" : "SYSCALL", meta);
++        if (riscvMode) {
++          tmpInst.setFullName("HALT");
++        } else {
++          tmpInst.getParams().add(0);
++          tmpInst.setFullName("SYSCALL 0");
++        }
+ 
+         try {
+           tmpInst.pack();
+@@ -921,6 +1055,7 @@
+     }
+ 
+     if (errors.size() > 0) {
++      errors.remapRows(rowMap);
+       throw errors;
+     }
+   }
+@@ -1032,6 +1167,10 @@
+    *  @return -1 if reg isn't a valid register, else a number of register
+    */
+   private int isRegister(String reg) {
++    // RISC-V register names (x0-x31 and ABI names) have their own syntax.
++    if (instructionBuilder.getIsa() == Isa.RISCV64) {
++      return RiscvRegisterNames.parse(reg);
++    }
+ 
+     try {
+       int num;
+diff -ruN a/src/main/java/org/edumips64/core/parser/ParserException.java b/src/main/java/org/edumips64/core/parser/ParserException.java
+--- a/src/main/java/org/edumips64/core/parser/ParserException.java	2026-11-12 19:54:42.134301662 +0100
++++ b/src/main/java/org/edumips64/core/parser/ParserException.java	2026-11-12 19:54:44.336869683 +0100
+@@ -54,6 +54,14 @@
+   protected void setError(boolean iserror) {
+     isError = iserror;
+   }
++  public int getRow() {
++    return row;
++  }
++
++  public void setRow(int row) {
++    this.row = row;
++  }
++
+   public boolean isError() {
+     return isError;
+   }
+diff -ruN a/src/main/java/org/edumips64/core/parser/ParserMultiException.java b/src/main/java/org/edumips64/core/parser/ParserMultiException.java
+--- a/src/main/java/org/edumips64/core/parser/ParserMultiException.java	2026-11-12 19:54:42.134254937 +0100
++++ b/src/main/java/org/edumips64/core/parser/ParserMultiException.java	2026-11-12 19:54:44.336913430 +0100
+@@ -73,6 +73,25 @@
+     return sb.toString();
+   }
+ 
++  /**
++   * Replaces the row of every error and warning using a map: the row r becomes rowMap[r]. It is used when the
++   * code has been rewritten before the analysis (for example to expand the pseudo-instructions) and the
++   * messages have to refer to the rows of the original code.
++   *
++   * @param rowMap the new row for each row of the analyzed code (index 0 is not used); can be null
++   */
++  public void remapRows(int[] rowMap) {
++    if (rowMap == null) {
++      return;
++    }
++
++    for (ParserException e : exceptions) {
++      if (e.getRow() > 0 && e.getRow() < rowMap.length) {
++        e.setRow(rowMap[e.getRow()]);
++      }
++    }
++  }
++
+   public int size() {
+     return exceptions.size();
+   }
+diff -ruN a/src/main/java/org/edumips64/core/parser/RiscvPseudoInstructions.java b/src/main/java/org/edumips64/core/parser/RiscvPseudoInstructions.java
+--- a/src/main/java/org/edumips64/core/parser/RiscvPseudoInstructions.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/parser/RiscvPseudoInstructions.java	2026-11-12 19:54:44.337033467 +0100
+@@ -0,0 +1,201 @@
++/*
++ * RiscvPseudoInstructions.java
++ *
++ * Expansion of the RISC-V pseudo-instructions, implemented in EduMIPS64.
++ * Part of EduMIPS64, licensed under the GNU GPL v2 (see LICENSE).
++ */
++package org.edumips64.core.parser;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Replaces the RISC-V pseudo-instructions with real instructions before the code is analyzed.
++ *
++ * <ul>
++ *   <li>{@code nop} becomes {@code addi x0, x0, 0};
++ *   <li>{@code mv rd, rs} becomes {@code addi rd, rs, 0};
++ *   <li>{@code li rd, imm} becomes {@code addi rd, x0, imm} when the constant fits in 12 signed bits, or
++ *       {@code lui} followed by {@code addi} for the other 32-bit signed constants (only {@code lui} when the low
++ *       12 bits are zero), with {@code addiw} for the constants from 0x7FFFF800 to 0x7FFFFFFF; constants that need
++ *       more than 32 signed bits are left unchanged, so the parser reports an error;
++ *   <li>{@code j label} becomes {@code jal x0, label};
++ *   <li>{@code ret} becomes {@code jalr x0, 0(x1)};
++ *   <li>{@code beqz rs, label} and {@code bnez rs, label} become {@code beq} and {@code bne} against {@code x0}.
++ * </ul>
++ *
++ * A pseudo-instruction that expands to two instructions keeps its label on the first of them. The result
++ * contains a map from the rows of the expanded code to those of the original, to report the errors correctly.
++ */
++public final class RiscvPseudoInstructions {
++  /** The expanded code and the map between its rows and the rows of the original code. */
++  public static final class Result {
++    public final String code;
++    /** For each row of the expanded code (starting from 1), the row of the original code. */
++    public final int[] rowMap;
++
++    Result(String code, int[] rowMap) {
++      this.code = code;
++      this.rowMap = rowMap;
++    }
++  }
++
++  private RiscvPseudoInstructions() {}
++
++  public static Result expand(String code) {
++    String[] lines = code.split("\n", -1);
++    StringBuilder out = new StringBuilder();
++    List<Integer> map = new ArrayList<>();
++    map.add(0);
++
++    for (int i = 0; i < lines.length; i++) {
++      List<String> expanded = expandLine(lines[i]);
++      if (expanded == null) {
++        expanded = new ArrayList<>();
++        expanded.add(lines[i]);
++      }
++
++      for (String line : expanded) {
++        if (map.size() > 1) {
++          out.append('\n');
++        }
++        out.append(line);
++        map.add(i + 1);
++      }
++    }
++
++    int[] rowMap = new int[map.size()];
++    for (int i = 0; i < rowMap.length; i++) {
++      rowMap[i] = map.get(i);
++    }
++    return new Result(out.toString(), rowMap);
++  }
++
++  /** Returns the lines that replace a pseudo-instruction, or null if the line is not one. */
++  private static List<String> expandLine(String line) {
++    String comment = "";
++    String body = line;
++    int semicolon = line.indexOf(';');
++    if (semicolon >= 0) {
++      body = line.substring(0, semicolon);
++      comment = line.substring(semicolon);
++    }
++
++    String rest = body.trim();
++    String label = "";
++    int colon = rest.indexOf(':');
++    if (colon > 0) {
++      String before = rest.substring(0, colon);
++      if (before.indexOf(' ') < 0 && before.indexOf('\t') < 0 && before.indexOf('"') < 0) {
++        label = before + ":";
++        rest = rest.substring(colon + 1).trim();
++      }
++    }
++
++    if (rest.length() == 0 || rest.charAt(0) == '.') {
++      return null;
++    }
++
++    int space = firstWhitespace(rest);
++    String mnemonic = (space < 0 ? rest : rest.substring(0, space)).toLowerCase();
++    String operandText = space < 0 ? "" : rest.substring(space).trim();
++    String[] ops = operandText.length() == 0 ? new String[0] : operandText.split(",");
++    for (int i = 0; i < ops.length; i++) {
++      ops[i] = ops[i].trim();
++    }
++
++    List<String> instructions = new ArrayList<>();
++    if (mnemonic.equals("nop") && ops.length == 0) {
++      instructions.add("addi x0, x0, 0");
++    } else if (mnemonic.equals("mv") && ops.length == 2) {
++      instructions.add("addi " + ops[0] + ", " + ops[1] + ", 0");
++    } else if (mnemonic.equals("j") && ops.length == 1) {
++      instructions.add("jal x0, " + ops[0]);
++    } else if (mnemonic.equals("ret") && ops.length == 0) {
++      instructions.add("jalr x0, 0(x1)");
++    } else if (mnemonic.equals("beqz") && ops.length == 2) {
++      instructions.add("beq " + ops[0] + ", x0, " + ops[1]);
++    } else if (mnemonic.equals("bnez") && ops.length == 2) {
++      instructions.add("bne " + ops[0] + ", x0, " + ops[1]);
++    } else if (mnemonic.equals("li") && ops.length == 2) {
++      Long value = parseConstant(ops[1]);
++      if (value == null || !expandConstant(ops[0], value, instructions)) {
++        return null;
++      }
++    } else {
++      return null;
++    }
++
++    List<String> lines = new ArrayList<>();
++    for (int i = 0; i < instructions.size(); i++) {
++      String text = instructions.get(i);
++      if (i == 0) {
++        text = (label.length() > 0 ? label + " " : "") + text + (comment.length() > 0 ? " " + comment : "");
++      }
++      lines.add(text);
++    }
++    return lines;
++  }
++
++  /** Builds the instructions that load a constant in a register; false if the constant is not supported. */
++  private static boolean expandConstant(String rd, long value, List<String> instructions) {
++    if (value >= -2048 && value <= 2047) {
++      instructions.add("addi " + rd + ", x0, " + value);
++      return true;
++    }
++
++    if (value < -2147483648L || value > 2147483647L) {
++      return false;
++    }
++
++    // lo is the low 12 bits seen as a signed number; hi20 is what lui must load so that hi20 * 4096 + lo = value.
++    long lo = ((value & 0xFFF) ^ 0x800) - 0x800;
++    long hi20 = ((value - lo) >> 12) & 0xFFFFF;
++    long luiValue = (long) (int) (hi20 << 12);
++    long sum = luiValue + lo;
++    // For the values from 0x7FFFF800 to 0x7FFFFFFF the sum overflows 32 bits: addiw wraps it back.
++    boolean needsAddiw = sum != value;
++    if (needsAddiw && (long) (int) sum != value) {
++      return false;
++    }
++
++    instructions.add("lui " + rd + ", " + hi20);
++    if (lo != 0) {
++      instructions.add((needsAddiw ? "addiw " : "addi ") + rd + ", " + rd + ", " + lo);
++    }
++    return true;
++  }
++
++  /** Reads a decimal or hexadecimal constant (with an optional sign); null if it is not a number. */
++  private static Long parseConstant(String text) {
++    String t = text.trim();
++    boolean negative = false;
++    if (t.startsWith("-")) {
++      negative = true;
++      t = t.substring(1).trim();
++    } else if (t.startsWith("+")) {
++      t = t.substring(1).trim();
++    }
++
++    try {
++      long value;
++      if (t.startsWith("0x") || t.startsWith("0X")) {
++        value = Long.parseLong(t.substring(2), 16);
++      } else {
++        value = Long.parseLong(t);
++      }
++      return negative ? -value : value;
++    } catch (NumberFormatException e) {
++      return null;
++    }
++  }
++
++  private static int firstWhitespace(String s) {
++    for (int i = 0; i < s.length(); i++) {
++      if (s.charAt(i) == ' ' || s.charAt(i) == '\t') {
++        return i;
++      }
++    }
++    return -1;
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/core/parser/RiscvRegisterNames.java b/src/main/java/org/edumips64/core/parser/RiscvRegisterNames.java
+--- a/src/main/java/org/edumips64/core/parser/RiscvRegisterNames.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/main/java/org/edumips64/core/parser/RiscvRegisterNames.java	2026-11-12 19:54:44.337086410 +0100
+@@ -0,0 +1,69 @@
++package org.edumips64.core.parser;
++
++/**
++ * Recognizes the names of the RISC-V integer registers: the architectural names x0-x31 and the
++ * ABI names (zero, ra, sp, gp, tp, t0-t6, s0/fp, s1-s11, a0-a7).
++ *
++ * Unlike the MIPS64 syntax, RISC-V register names have no "$" or "r" prefix.
++ */
++public final class RiscvRegisterNames {
++  /** ABI names, indexed by register number. Register 8 is also known as "fp". */
++  private static final String[] ABI_NAMES = {
++    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
++    "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
++    "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7",
++    "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"
++  };
++
++  private RiscvRegisterNames() {}
++
++  /**
++   * Parses a register name.
++   *
++   * @param name the name to parse, e.g. "x5", "a0" or "sp"
++   * @return the register number (0-31), or -1 if the name is not a valid RISC-V register
++   */
++  public static int parse(String name) {
++    if (name == null) {
++      return -1;
++    }
++    String n = name.trim().toLowerCase();
++    if (n.isEmpty()) {
++      return -1;
++    }
++
++    // Architectural names: x0 ... x31, without leading zeros or signs.
++    if (n.charAt(0) == 'x' && n.length() >= 2 && n.length() <= 3) {
++      String digits = n.substring(1);
++      // Plain loop instead of String.chars(), which is not available in the GWT JRE emulation
++      // used to compile the simulator core for the web client.
++      boolean onlyDigits = true;
++      for (int i = 0; i < digits.length(); i++) {
++        char c = digits.charAt(i);
++        if (c < '0' || c > '9') {
++          onlyDigits = false;
++          break;
++        }
++      }
++      boolean leadingZero = digits.length() > 1 && digits.charAt(0) == '0';
++      if (onlyDigits && !leadingZero) {
++        int num = Integer.parseInt(digits);
++        if (num < 32) {
++          return num;
++        }
++      }
++      return -1;
++    }
++
++    // ABI names.
++    if (n.equals("fp")) {
++      return 8;
++    }
++    for (int i = 0; i < ABI_NAMES.length; i++) {
++      if (ABI_NAMES[i].equals(n)) {
++        return i;
++      }
++    }
++    return -1;
++  }
++}
+diff -ruN a/src/main/java/org/edumips64/utils/ConfigKey.java b/src/main/java/org/edumips64/utils/ConfigKey.java
+--- a/src/main/java/org/edumips64/utils/ConfigKey.java	2026-11-12 19:54:42.144324895 +0100
++++ b/src/main/java/org/edumips64/utils/ConfigKey.java	2026-11-12 19:54:44.350739124 +0100
+@@ -24,6 +24,7 @@
+     RAW_COLOR("RAWColor"),
+     SAME_IF_COLOR("SAMEIFColor"),
+     FORWARDING("forwarding"),
++    ISA("isa"),
+     WARNINGS("warnings"),
+     VERBOSE("verbose"),
+     SYNC_EXCEPTIONS_MASKED("syncexc-masked"),
+diff -ruN a/src/main/java/org/edumips64/utils/ConfigStore.java b/src/main/java/org/edumips64/utils/ConfigStore.java
+--- a/src/main/java/org/edumips64/utils/ConfigStore.java	2026-11-12 19:54:42.144507232 +0100
++++ b/src/main/java/org/edumips64/utils/ConfigStore.java	2026-11-12 19:54:44.350788444 +0100
+@@ -59,6 +59,8 @@
+ 
+     // Simulation parameters.
+     ConfigStore.defaults.put(ConfigKey.FORWARDING, false);
++    // Instruction set to be used by the parser and the instruction builder: "mips64" (default) or "riscv64".
++    ConfigStore.defaults.put(ConfigKey.ISA, "mips64");
+     ConfigStore.defaults.put(ConfigKey.WARNINGS, false);
+     ConfigStore.defaults.put(ConfigKey.VERBOSE, true);
+     ConfigStore.defaults.put(ConfigKey.SYNC_EXCEPTIONS_MASKED, false);
+diff -ruN a/src/main/java/org/edumips64/utils/InMemoryConfigStore.java b/src/main/java/org/edumips64/utils/InMemoryConfigStore.java
+--- a/src/main/java/org/edumips64/utils/InMemoryConfigStore.java	2026-11-12 19:54:42.144455306 +0100
++++ b/src/main/java/org/edumips64/utils/InMemoryConfigStore.java	2026-11-12 19:54:44.348667666 +0100
+@@ -15,6 +15,26 @@
+     data = new HashMap<>();
+   }
+ 
++  /**
++   * Returns an in-memory copy of the current values of a configuration store. Changes made to the copy
++   * do not reach the original.
++   */
++  public static InMemoryConfigStore snapshotOf(ConfigStore original) {
++    InMemoryConfigStore copy = new InMemoryConfigStore(ConfigStore.defaults);
++    for (Map.Entry<ConfigKey, Object> e : ConfigStore.defaults.entrySet()) {
++      ConfigKey key = e.getKey();
++      Object type = e.getValue();
++      if (type instanceof String) {
++        copy.putString(key, original.getString(key));
++      } else if (type instanceof Boolean) {
++        copy.putBoolean(key, original.getBoolean(key));
++      } else if (type instanceof Integer) {
++        copy.putInt(key, original.getInt(key));
++      }
++    }
++    return copy;
++  }
++
+   @Override
+   public void putString(ConfigKey key, String value) {
+     data.put(key, value);
+diff -ruN a/src/main/java/org/edumips64/utils/cli/Args.java b/src/main/java/org/edumips64/utils/cli/Args.java
+--- a/src/main/java/org/edumips64/utils/cli/Args.java	2026-11-12 19:54:42.145226922 +0100
++++ b/src/main/java/org/edumips64/utils/cli/Args.java	2026-11-12 19:54:44.349383886 +0100
+@@ -27,6 +27,9 @@
+     @Option(names = {"-v", "--verbose"}, descriptionKey = "verbose", defaultValue = "false")
+     private boolean verbose;
+ 
++    @Option(names = {"--isa"}, descriptionKey = "isa")
++    private String isa;
++
+     @Option(names = {"--no-banner"}, descriptionKey = "noBanner", defaultValue = "false")
+     private boolean noBanner;
+ 
+@@ -46,6 +49,9 @@
+ 
+     public boolean isVerbose() { return verbose; }
+ 
++    /** @return the ISA requested with --isa, or null if the option was not given. */
++    public String getIsa() { return isa; }
++
+     public boolean isNoBanner() { return noBanner; }
+ 
+     @Override
+diff -ruN a/src/main/java/org/edumips64/utils/cli/Cli.java b/src/main/java/org/edumips64/utils/cli/Cli.java
+--- a/src/main/java/org/edumips64/utils/cli/Cli.java	2026-11-12 19:54:42.145124959 +0100
++++ b/src/main/java/org/edumips64/utils/cli/Cli.java	2026-11-12 19:54:44.349281758 +0100
+@@ -4,6 +4,8 @@
+ import org.edumips64.core.is.BUBBLE;
+ import org.edumips64.core.is.InstructionBuilder;
+ import org.edumips64.core.parser.Parser;
++import org.edumips64.core.is.Isa;
++import org.edumips64.utils.ConfigKey;
+ import org.edumips64.utils.ConfigStore;
+ import org.edumips64.utils.CurrentLocale;
+ import org.edumips64.utils.MetaInfo;
+@@ -59,6 +61,41 @@
+         c.setStatus(CPU.CPUStatus.READY);
+     }
+ 
++    /**
++     * Shows or changes the instruction set. With no argument prints the current ISA; with an argument
++     * ("mips64" or "riscv64") stores it in the configuration and resets the simulator, because the
++     * instruction dictionary and the register names depend on the ISA.
++     */
++    @Command(name = "isa")
++    void isa(@picocli.CommandLine.Parameters(arity = "0..1", paramLabel = "<isa>") String name) {
++        if (name == null) {
++            System.out.println(CurrentLocale.getString("CLI.ISA.CURRENT") + " "
++                + Isa.fromConfigValue(configStore.getString(ConfigKey.ISA)).getConfigValue());
++            return;
++        }
++        Isa requested = parseIsa(name);
++        if (requested == null) {
++            System.err.println(CurrentLocale.getString("CLI.ISA.UNKNOWN") + " " + name);
++            return;
++        }
++        configStore.putString(ConfigKey.ISA, requested.getConfigValue());
++        reset();
++        System.out.println(CurrentLocale.getString("CLI.ISA.SET") + " " + requested.getConfigValue());
++    }
++
++    /** @return the ISA whose configuration value matches name (case-insensitive), or null if none does. */
++    public static Isa parseIsa(String name) {
++        if (name == null) {
++            return null;
++        }
++        for (Isa i : Isa.values()) {
++            if (i.getConfigValue().equalsIgnoreCase(name.trim())) {
++                return i;
++            }
++        }
++        return null;
++    }
++
+     @Command(name = "exit")
+     void exit() {
+         System.out.println(CurrentLocale.getString("CLI.EXIT"));
+diff -ruN a/src/main/resources/CliMessages.properties b/src/main/resources/CliMessages.properties
+--- a/src/main/resources/CliMessages.properties	2026-11-12 19:54:42.308432147 +0100
++++ b/src/main/resources/CliMessages.properties	2026-11-12 19:54:44.353194188 +0100
+@@ -41,4 +41,5 @@
+ # Reset command messages
+ .reset.usage.description=Reset the CPU state machine
+ 
+-.usage.commandListHeading=Available commands:%n
+\ No newline at end of file
++.usage.commandListHeading=Available commands:%n
++.isa.usage.description=Show or set the instruction set (mips64 or riscv64); setting it resets the simulator
+diff -ruN a/src/main/resources/CliMessages_it.properties b/src/main/resources/CliMessages_it.properties
+--- a/src/main/resources/CliMessages_it.properties	2026-11-12 19:54:42.146528306 +0100
++++ b/src/main/resources/CliMessages_it.properties	2026-11-12 19:54:44.350921555 +0100
+@@ -42,4 +42,5 @@
+ # Reset command messages
+ .reset.usage.description=Resetta la macchina a stati della CPU
+ 
+-.usage.commandListHeading=Comandi disponibili:%n
+\ No newline at end of file
++.usage.commandListHeading=Comandi disponibili:%n
++.isa.usage.description=Mostra o imposta l'instruction set (mips64 o riscv64); l'impostazione resetta il simulatore
+diff -ruN a/src/main/resources/CliMessages_zh.properties b/src/main/resources/CliMessages_zh.properties
+--- a/src/main/resources/CliMessages_zh.properties	2026-11-12 19:54:42.308559957 +0100
++++ b/src/main/resources/CliMessages_zh.properties	2026-11-12 19:54:44.353290851 +0100
+@@ -42,3 +42,5 @@
+ .reset.usage.description=重置 CPU 状态机器
+ 
+ .usage.commandListHeading=可用命令：%n
++
++.isa.usage.description=Show or set the instruction set (mips64 or riscv64); setting it resets the simulator
+diff -ruN a/src/main/resources/Messages.properties b/src/main/resources/Messages.properties
+--- a/src/main/resources/Messages.properties	2026-11-12 19:54:42.308382162 +0100
++++ b/src/main/resources/Messages.properties	2026-11-12 19:54:44.353146176 +0100
+@@ -6,3 +6,4 @@
+ headless=Runs EduMIPS64 in headless mode (no gui)
+ verbose=Verbose mode: show detailed simulator output (default is quiet mode)
+ noBanner=Suppress the EduMIPS64 ASCII-art banner on startup (useful for scripts)
++isa=Instruction set to use: mips64 (default) or riscv64
+diff -ruN a/src/main/resources/Messages_it.properties b/src/main/resources/Messages_it.properties
+--- a/src/main/resources/Messages_it.properties	2026-11-12 19:54:42.308321405 +0100
++++ b/src/main/resources/Messages_it.properties	2026-11-12 19:54:44.353094867 +0100
+@@ -6,3 +6,4 @@
+ headless=Esegue EduMIPS64 in modalità headless (senza interfaccia grafica)
+ verbose=Modalità verbose: mostra l'output dettagliato del simulatore (default è modalità silenziosa)
+ noBanner=Disabilita il banner ASCII di EduMIPS64 all'avvio (utile per gli script)
++isa=Instruction set da usare: mips64 (predefinito) o riscv64
+diff -ruN a/src/main/resources/Messages_zh.properties b/src/main/resources/Messages_zh.properties
+--- a/src/main/resources/Messages_zh.properties	2026-11-12 19:54:42.308483540 +0100
++++ b/src/main/resources/Messages_zh.properties	2026-11-12 19:54:44.353243530 +0100
+@@ -6,3 +6,4 @@
+ headless=以无界面模式运行 EduMIPS64（无图形用户界面）
+ verbose=详细模式：显示模拟器的详细输出（默认为静默模式）
+ noBanner=在启动时禁用 EduMIPS64 ASCII 横幅（适合脚本使用）
++isa=Instruction set to use: mips64 (default) or riscv64
+diff -ruN a/src/main/resources/org/edumips64/utils/CurrentLocaleMessages.properties b/src/main/resources/org/edumips64/utils/CurrentLocaleMessages.properties
+--- a/src/main/resources/org/edumips64/utils/CurrentLocaleMessages.properties	2026-11-12 19:54:42.308257328 +0100
++++ b/src/main/resources/org/edumips64/utils/CurrentLocaleMessages.properties	2026-11-12 19:54:44.352929284 +0100
+@@ -76,11 +76,16 @@
+ ROW=Row
+ COLUMN=Column
+ IMMEDIATE_TOO_LARGE=Immediate value too large: it must fit in 16 signed bits (-32768 to 32767)
++IMMEDIATE12_TOO_LARGE=Immediate value too large: it must fit in 12 signed bits (-2048 to 2047)
++IMMEDIATE20_TOO_LARGE=Immediate value too large: it must fit in 20 bits (from -524288 to 1048575)
++RISCV_BRANCH_TOO_FAR=Branch target too far: the offset must fit in 13 signed bits (from -4096 to 4094 bytes)
++RISCV_JUMP_TOO_FAR=Jump target too far: the offset must fit in 21 signed bits (about 1 MiB)
+ WORD_TOO_LARGE=Word value too large: it must fit in 64 signed bits
+ WORD32_TOO_LARGE=Word32 value too large: it must fit in 32 signed bits (-2147483648 to 2147483647)
+ WORD16_TOO_LARGE=Word16 value too large: it must fit in 16 signed bits (-32768 to 32767)
+ BYTE_TOO_LARGE=Byte value too large: it must fit in 8 signed bits (-128 to 127)
+ 5BIT_IMMEDIATE_TOO_LARGE=Immediate value too large: it must fit in 5 unsigned bits (0 to 31)
++6BIT_IMMEDIATE_TOO_LARGE=Immediate value too large: it must fit in 6 unsigned bits (0 to 63)
+ 3BIT_IMMEDIATE_TOO_LARGE=Immediate value too large: it must fit in 3 unsigned bits (0 to 7)
+ VALUE_MISS=Missing value for memory cell
+ INVALID_DIRECTIVE_IN_CODE=Invalid directive in the code section
+@@ -261,3 +266,6 @@
+ CLI.UNKNOWN.COMMAND.HINT=Type 'help' for the command list.
+ LOG.HEADLESS_MSG=Cannot start GUI in a headless environment.
+ TEST_MESSAGE_ONLY_IN_ENGLISH_DO_NOT_TRANSLATE=This message is only in English, used in unit tests, and should not be translated.
++CLI.ISA.CURRENT=Current ISA:
++CLI.ISA.SET=ISA set to:
++CLI.ISA.UNKNOWN=Unknown ISA (use mips64 or riscv64):
+diff -ruN a/src/main/resources/org/edumips64/utils/CurrentLocaleMessages_it.properties b/src/main/resources/org/edumips64/utils/CurrentLocaleMessages_it.properties
+--- a/src/main/resources/org/edumips64/utils/CurrentLocaleMessages_it.properties	2026-11-12 19:54:42.308087643 +0100
++++ b/src/main/resources/org/edumips64/utils/CurrentLocaleMessages_it.properties	2026-11-12 19:54:44.353037923 +0100
+@@ -77,11 +77,16 @@
+ ROW=Riga
+ COLUMN=Colonna
+ IMMEDIATE_TOO_LARGE=Valore immediato troppo grande: deve entrare in 16 bit con segno (da -32768 a 32767)
++IMMEDIATE12_TOO_LARGE=Valore immediato troppo grande: deve entrare in 12 bit con segno (da -2048 a 2047)
++IMMEDIATE20_TOO_LARGE=Valore immediato troppo grande: deve entrare in 20 bit (da -524288 a 1048575)
++RISCV_BRANCH_TOO_FAR=Destinazione del branch troppo lontana: l'offset deve entrare in 13 bit con segno (da -4096 a 4094 byte)
++RISCV_JUMP_TOO_FAR=Destinazione del salto troppo lontana: l'offset deve entrare in 21 bit con segno (circa 1 MiB)
+ WORD_TOO_LARGE=Valore troppo grande per un campo Word: deve entrare in 64 bit con segno
+ WORD32_TOO_LARGE=Valore troppo grande per un campo Word32: deve entrare in 32 bit con segno (da -2147483648 a 2147483647)
+ WORD16_TOO_LARGE=Valore troppo grande per un campo Word16: deve entrare in 16 bit con segno (da -32768 a 32767)
+ BYTE_TOO_LARGE=Valore troppo grande per un campo Byte: deve entrare in 8 bit con segno (da -128 a 127)
+ 5BIT_IMMEDIATE_TOO_LARGE=Valore immediato troppo grande: deve entrare in 5 bit senza segno (da 0 a 31)
++6BIT_IMMEDIATE_TOO_LARGE=Valore immediato troppo grande: deve entrare in 6 bit senza segno (da 0 a 63)
+ 3BIT_IMMEDIATE_TOO_LARGE=Valore immediato troppo grande: deve entrare in 3 bit senza segno (da 0 a 7)
+ VALUE_MISS=Manca il valore da assegnare alla cella di memoria
+ INVALID_DIRECTIVE_IN_CODE=Direttiva non valida nella sezione codice
+@@ -249,3 +254,6 @@
+ CLI.HELP.NO.TOPICS=Nessun argomento di documentazione è incluso in questa build.
+ CLI.UNKNOWN.COMMAND=Comando sconosciuto:
+ CLI.UNKNOWN.COMMAND.HINT=Digita 'help' per la lista dei comandi.
++CLI.ISA.CURRENT=ISA corrente:
++CLI.ISA.SET=ISA impostata a:
++CLI.ISA.UNKNOWN=ISA sconosciuta (usare mips64 o riscv64):
+diff -ruN a/src/main/resources/org/edumips64/utils/CurrentLocaleMessages_zh.properties b/src/main/resources/org/edumips64/utils/CurrentLocaleMessages_zh.properties
+--- a/src/main/resources/org/edumips64/utils/CurrentLocaleMessages_zh.properties	2026-11-12 19:54:42.308197647 +0100
++++ b/src/main/resources/org/edumips64/utils/CurrentLocaleMessages_zh.properties	2026-11-12 19:54:44.352872184 +0100
+@@ -242,3 +242,6 @@
+ CLI.HELP.NO.TOPICS=此版本未包含任何文档主题。
+ CLI.UNKNOWN.COMMAND=未知命令：
+ CLI.UNKNOWN.COMMAND.HINT=输入 'help' 查看命令列表。
++CLI.ISA.CURRENT=Current ISA:
++CLI.ISA.SET=ISA set to:
++CLI.ISA.UNKNOWN=Unknown ISA (use mips64 or riscv64):
+diff -ruN a/src/test/java/org/edumips64/core/is/IsaSelectionTest.java b/src/test/java/org/edumips64/core/is/IsaSelectionTest.java
+--- a/src/test/java/org/edumips64/core/is/IsaSelectionTest.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/test/java/org/edumips64/core/is/IsaSelectionTest.java	2026-11-12 19:54:44.320402096 +0100
+@@ -0,0 +1,42 @@
++package org.edumips64.core.is;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertTrue;
++
++import org.edumips64.BaseWithInstructionBuilderTest;
++import org.edumips64.utils.ConfigKey;
++import org.junit.Test;
++
++/** Tests the selection of the instruction set (MIPS64 or RISC-V) done through the configuration. */
++public class IsaSelectionTest extends BaseWithInstructionBuilderTest {
++  @Test
++  public void mips64IsTheDefault() {
++    assertEquals(Isa.MIPS64, instructionBuilder.getIsa());
++    assertNotNull(instructionBuilder.buildInstruction("ADD"));
++    assertTrue(instructionBuilder.getSupportedInstructionString().contains("add"));
++  }
++
++  @Test
++  public void riscvSelectionUsesTheRiscvDictionary() {
++    config.putString(ConfigKey.ISA, "riscv64");
++    assertEquals(Isa.RISCV64, instructionBuilder.getIsa());
++    // MIPS64 mnemonics are not available in RISC-V mode (the RISC-V instructions are added in later steps).
++    assertNull(instructionBuilder.buildInstruction("DADD"));
++  }
++
++  @Test
++  public void switchingBackRestoresMips64() {
++    config.putString(ConfigKey.ISA, "riscv64");
++    config.putString(ConfigKey.ISA, "mips64");
++    assertEquals(Isa.MIPS64, instructionBuilder.getIsa());
++    assertNotNull(instructionBuilder.buildInstruction("DADD"));
++  }
++
++  @Test
++  public void unknownValueFallsBackToMips64() {
++    config.putString(ConfigKey.ISA, "sparc");
++    assertEquals(Isa.MIPS64, instructionBuilder.getIsa());
++  }
++}
+diff -ruN a/src/test/java/org/edumips64/core/is/RiscvAluTest.java b/src/test/java/org/edumips64/core/is/RiscvAluTest.java
+--- a/src/test/java/org/edumips64/core/is/RiscvAluTest.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/test/java/org/edumips64/core/is/RiscvAluTest.java	2026-11-12 19:54:44.320448713 +0100
+@@ -0,0 +1,154 @@
++package org.edumips64.core.is;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertTrue;
++import static org.junit.Assert.fail;
++
++import org.edumips64.core.BitSet32;
++import org.edumips64.core.CPU;
++import org.edumips64.core.CacheSimulator;
++import org.edumips64.core.IOManager;
++import org.edumips64.core.Memory;
++import org.edumips64.core.SymbolTable;
++import org.edumips64.core.parser.Parser;
++import org.edumips64.core.parser.ParserMultiException;
++import org.edumips64.utils.ConfigKey;
++import org.edumips64.utils.ConfigStore;
++import org.edumips64.utils.InMemoryConfigStore;
++import org.edumips64.utils.io.LocalFileUtils;
++import org.junit.Test;
++
++/** Tests of the RISC-V (RV64I) register-register and register-immediate instructions. */
++public class RiscvAluTest {
++  /** A complete simulator instance configured for the given ISA. */
++  private static class Env {
++    final ConfigStore config = new InMemoryConfigStore(ConfigStore.defaults);
++    final Memory memory = new Memory();
++    final CPU cpu;
++    final Parser parser;
++
++    Env(String isa, boolean forwarding) {
++      config.putString(ConfigKey.ISA, isa);
++      config.putBoolean(ConfigKey.FORWARDING, forwarding);
++      cpu = new CPU(memory, config, new BUBBLE());
++      SymbolTable symTab = new SymbolTable(memory);
++      IOManager iom = new IOManager(new LocalFileUtils(), memory);
++      InstructionBuilder builder = new InstructionBuilder(memory, iom, cpu, new CacheSimulator(), config);
++      parser = new Parser(new LocalFileUtils(), symTab, memory, builder);
++    }
++
++    /** Parses the code; returns the exception if there are errors (warnings are ignored), or null. */
++    ParserMultiException parse(String code) throws Exception {
++      try {
++        parser.doParsing(code);
++      } catch (ParserMultiException e) {
++        if (e.hasErrors()) {
++          return e;
++        }
++      }
++      return null;
++    }
++
++    void run() throws Exception {
++      cpu.setStatus(CPU.CPUStatus.RUNNING);
++      try {
++        for (int i = 0; i < 10000; i++) {
++          cpu.step();
++        }
++      } catch (HaltException e) {
++        return;
++      }
++      fail("The program did not terminate");
++    }
++
++    long reg(int n) {
++      return cpu.getRegister(n).getValue();
++    }
++  }
++
++  private static String encoding(String instruction) throws Exception {
++    Env env = new Env("riscv64", false);
++    assertNull("Parse error in: " + instruction, env.parse(".code\n" + instruction + "\nHALT"));
++    BitSet32 repr = env.memory.getInstruction(0).getRepr();
++    return repr.getHexString().toUpperCase();
++  }
++
++  @Test
++  public void encodingsMatchTheSpecification() throws Exception {
++    String[][] cases = {
++      {"add x9, x20, x21", "015A04B3"},
++      {"add x16, x15, x5", "00578833"},
++      {"addi x9, x9, 1", "00148493"},
++      {"sub x5, x6, x7", "407302B3"},
++      {"sltu x3, x4, x5", "005231B3"},
++      {"srai x1, x2, 3", "40315093"},
++      {"slli x1, x2, 63", "03F11093"},
++      {"addi x1, x0, -1", "FFF00093"},
++      {"addi x1, x0, 0xFFF", "FFF00093"},
++      // ABI names: sp = x2, a0 = x10, ra = x1.
++      {"add sp, a0, ra", "00150133"},
++    };
++    for (String[] c : cases) {
++      assertEquals(c[0], c[1], encoding(c[0]));
++    }
++  }
++
++  private static final String PROGRAM =
++      ".code\n"
++          + "addi x1, x0, 5\naddi x2, x0, -3\nadd x3, x1, x2\nsub x4, x1, x2\nand x5, x1, x2\nor x6, x1, x2\n"
++          + "xor x7, x1, x2\nslt x8, x2, x1\nsltu x9, x2, x1\nslli x10, x1, 4\nsrli x11, x2, 60\nsrai x12, x2, 1\n"
++          + "sll x13, x1, x1\nsrl x14, x2, x1\nsra x15, x2, x1\naddi x16, x1, 2047\naddi x17, x1, -2048\n"
++          + "andi x18, x2, 0xFF\nori x19, x1, 0x100\nxori x20, x1, -1\nslti x21, x2, 0\nsltiu x22, x2, -1\n"
++          + "sltiu x23, x1, -1\naddi x0, x1, 7\nadd x24, x0, x1\nHALT\n";
++
++  private static final long[][] EXPECTED = {
++    {3, 2}, {4, 8}, {5, 5}, {6, -3}, {7, -8}, {8, 1}, {9, 0}, {10, 80}, {11, 15}, {12, -2}, {13, 160},
++    {14, 0x07FFFFFFFFFFFFFFL}, {15, -1}, {16, 2052}, {17, -2043}, {18, 253}, {19, 261}, {20, -6}, {21, 1},
++    {22, 1}, {23, 1}, {0, 0}, {24, 5}
++  };
++
++  private void runProgramAndCheckResults(boolean forwarding) throws Exception {
++    Env env = new Env("riscv64", forwarding);
++    assertNull(env.parse(PROGRAM));
++    env.run();
++    for (long[] e : EXPECTED) {
++      assertEquals("x" + e[0] + " (forwarding: " + forwarding + ")", e[1], env.reg((int) e[0]));
++    }
++  }
++
++  @Test
++  public void programGivesTheExpectedResultsWithoutForwarding() throws Exception {
++    runProgramAndCheckResults(false);
++  }
++
++  @Test
++  public void programGivesTheExpectedResultsWithForwarding() throws Exception {
++    runProgramAndCheckResults(true);
++  }
++
++  @Test
++  public void invalidOperandsAreRejected() throws Exception {
++    String[] invalid = {
++      "addi x1, x0, 2048", "addi x1, x0, -2049", "addi x1, x0, 0x1000",   // 12-bit signed immediate
++      "slli x1, x2, 64", "slli x1, x2, -1",                                // 6-bit unsigned shift amount
++      "add $t0, x1, x2", "add x1, x2, r3", "addi x1, x32, 1",              // register names
++    };
++    for (String line : invalid) {
++      assertNotNull("Should be rejected: " + line, new Env("riscv64", false).parse(".code\n" + line + "\nHALT"));
++    }
++    assertNull(new Env("riscv64", false).parse(".code\naddi x1, x0, 2047\nHALT"));
++  }
++
++  @Test
++  public void mips64ModeIsUnchanged() throws Exception {
++    Env env = new Env("mips64", false);
++    assertNull(env.parse(".code\nDADDI r1, r0, 5\nDADDU r2, r1, r1\nSYSCALL 0"));
++    env.run();
++    assertEquals(10, env.reg(2));
++    assertNotNull(new Env("mips64", false).parse(".code\nADD x1, x2, x3\nSYSCALL 0"));
++    assertNotNull(new Env("mips64", false).parse(".code\nSLLI r1, r2, 3\nSYSCALL 0"));
++    assertTrue(new Env("mips64", false).config.getString(ConfigKey.ISA).equals("mips64"));
++  }
++}
+diff -ruN a/src/test/java/org/edumips64/core/is/RiscvControlFlowTest.java b/src/test/java/org/edumips64/core/is/RiscvControlFlowTest.java
+--- a/src/test/java/org/edumips64/core/is/RiscvControlFlowTest.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/test/java/org/edumips64/core/is/RiscvControlFlowTest.java	2026-11-12 19:54:44.320499859 +0100
+@@ -0,0 +1,224 @@
++package org.edumips64.core.is;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.fail;
++
++import org.edumips64.core.CPU;
++import org.edumips64.core.CacheSimulator;
++import org.edumips64.core.IOManager;
++import org.edumips64.core.Memory;
++import org.edumips64.core.SymbolTable;
++import org.edumips64.core.parser.Parser;
++import org.edumips64.core.parser.ParserMultiException;
++import org.edumips64.utils.ConfigKey;
++import org.edumips64.utils.ConfigStore;
++import org.edumips64.utils.InMemoryConfigStore;
++import org.edumips64.utils.io.LocalFileUtils;
++import org.junit.Test;
++
++/** Tests of the RISC-V (RV64I) lui, auipc, branch and jump instructions. */
++public class RiscvControlFlowTest {
++  private static class Env {
++    final ConfigStore config = new InMemoryConfigStore(ConfigStore.defaults);
++    final Memory memory = new Memory();
++    final CPU cpu;
++    final Parser parser;
++
++    Env(boolean forwarding) {
++      config.putString(ConfigKey.ISA, "riscv64");
++      config.putBoolean(ConfigKey.FORWARDING, forwarding);
++      cpu = new CPU(memory, config, new BUBBLE());
++      SymbolTable symTab = new SymbolTable(memory);
++      IOManager iom = new IOManager(new LocalFileUtils(), memory);
++      InstructionBuilder builder = new InstructionBuilder(memory, iom, cpu, new CacheSimulator(), config);
++      parser = new Parser(new LocalFileUtils(), symTab, memory, builder);
++    }
++
++    ParserMultiException parse(String code) throws Exception {
++      try {
++        parser.doParsing(code);
++      } catch (ParserMultiException e) {
++        if (e.hasErrors()) {
++          return e;
++        }
++      }
++      return null;
++    }
++
++    void run() throws Exception {
++      cpu.setStatus(CPU.CPUStatus.RUNNING);
++      try {
++        for (int i = 0; i < 100000; i++) {
++          cpu.step();
++        }
++      } catch (HaltException e) {
++        return;
++      }
++      fail("The program did not terminate");
++    }
++
++    long reg(int n) {
++      return cpu.getRegister(n).getValue();
++    }
++
++    String encodingAt(int address) throws Exception {
++      return memory.getInstruction(address).getRepr().getHexString().toUpperCase();
++    }
++  }
++
++  private static String encoding(String program, int address) throws Exception {
++    Env env = new Env(false);
++    assertNull("Parse error in: " + program, env.parse(program));
++    return env.encodingAt(address);
++  }
++
++  @Test
++  public void encodingsMatchTheSpecification() throws Exception {
++    assertEquals("123450B7", encoding(".code\nlui x1, 0x12345\nHALT", 0));
++    assertEquals("00001117", encoding(".code\nauipc x2, 1\nHALT", 0));
++    assertEquals("008000EF", encoding(".code\njal x1, l\naddi x0, x0, 0\nl: HALT", 0));
++    assertEquals("00208463", encoding(".code\nbeq x1, x2, l\naddi x0, x0, 0\nl: HALT", 0));
++    assertEquals("FE209EE3", encoding(".code\nl: addi x0, x0, 0\nbne x1, x2, l\nHALT", 4));
++    assertEquals("004100E7", encoding(".code\njalr x1, 4(x2)\nHALT", 0));
++  }
++
++  @Test
++  public void luiAndAuipcBuildConstantsAndAddresses() throws Exception {
++    String program = ".code\n"
++        + "lui x1, 0x12345\nlui x2, 0x80000\nlui x3, 0xFFFFF\nlui x4, -1\n"
++        + "lui x5, 0x12346\naddi x5, x5, -1\n"
++        + "auipc x6, 0\nauipc x7, 1\nauipc x8, -1\nHALT\n";
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env(forwarding);
++      assertNull(env.parse(program));
++      env.run();
++      assertEquals(0x12345000L, env.reg(1));
++      assertEquals(-2147483648L, env.reg(2));
++      assertEquals(-4096L, env.reg(3));
++      assertEquals(-4096L, env.reg(4));
++      assertEquals(0x12345FFFL, env.reg(5));
++      assertEquals(24L, env.reg(6));
++      assertEquals(28L + 4096, env.reg(7));
++      assertEquals(32L - 4096, env.reg(8));
++    }
++  }
++
++  private static final String BRANCHES =
++      ".code\n"
++          + "addi x1, x0, 5\naddi x2, x0, -3\naddi x10, x0, 0\n"
++          // taken branches: each adds 1 (the skipped instruction would add 100)
++          + "beq x1, x1, t1\naddi x10, x10, 100\nt1: addi x10, x10, 1\n"
++          + "bne x1, x2, t2\naddi x10, x10, 100\nt2: addi x10, x10, 1\n"
++          + "blt x2, x1, t3\naddi x10, x10, 100\nt3: addi x10, x10, 1\n"
++          + "bge x1, x2, t4\naddi x10, x10, 100\nt4: addi x10, x10, 1\n"
++          + "bltu x1, x2, t5\naddi x10, x10, 100\nt5: addi x10, x10, 1\n"
++          + "bgeu x2, x1, t6\naddi x10, x10, 100\nt6: addi x10, x10, 1\n"
++          // branches that are not taken: each falls through and adds 10
++          + "beq x1, x2, n1\naddi x10, x10, 10\nn1: bne x1, x1, n2\naddi x10, x10, 10\n"
++          + "n2: blt x1, x2, n3\naddi x10, x10, 10\nn3: bge x2, x1, n4\naddi x10, x10, 10\n"
++          + "n4: bltu x2, x1, n5\naddi x10, x10, 10\nn5: bgeu x1, x2, n6\naddi x10, x10, 10\n"
++          + "n6: HALT\n";
++
++  @Test
++  public void allTheBranchesTakeTheRightPath() throws Exception {
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env(forwarding);
++      assertNull(env.parse(BRANCHES));
++      env.run();
++      assertEquals("forwarding: " + forwarding, 66L, env.reg(10));
++    }
++  }
++
++  @Test
++  public void backwardBranchesMakeLoops() throws Exception {
++    String program = ".code\naddi x1, x0, 0\naddi x2, x0, 5\nloop: add x1, x1, x2\naddi x2, x2, -1\nbne x2, x0, loop\nHALT\n";
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env(forwarding);
++      assertNull(env.parse(program));
++      env.run();
++      assertEquals(15L, env.reg(1));
++      assertEquals(0L, env.reg(2));
++    }
++  }
++
++  @Test
++  public void aBranchThatUsesAFreshResultWaitsForIt() throws Exception {
++    String program = ".code\naddi x1, x0, 3\nbne x1, x0, end\naddi x2, x0, 1\nend: HALT\n";
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env(forwarding);
++      assertNull(env.parse(program));
++      env.run();
++      assertEquals(0L, env.reg(2));
++    }
++  }
++
++  @Test
++  public void jalSavesTheReturnAddressAndJalrReturns() throws Exception {
++    String program = ".code\njal x1, f\naddi x5, x0, 7\nHALT\nf: addi x6, x0, 9\njalr x0, 0(x1)\n";
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env(forwarding);
++      assertNull(env.parse(program));
++      env.run();
++      assertEquals(4L, env.reg(1));
++      assertEquals(7L, env.reg(5));
++      assertEquals(9L, env.reg(6));
++    }
++  }
++
++  @Test
++  public void jalToX0DoesNotSaveALink() throws Exception {
++    Env env = new Env(false);
++    assertNull(env.parse(".code\njal x0, over\naddi x7, x0, 1\nover: addi x8, x0, 2\nHALT\n"));
++    env.run();
++    assertEquals(0L, env.reg(0));
++    assertEquals(0L, env.reg(7));
++    assertEquals(2L, env.reg(8));
++  }
++
++  @Test
++  public void jalrClearsTheLowestBitOfTheTarget() throws Exception {
++    String program = ".code\naddi x3, x0, 16\njalr x4, 1(x3)\naddi x5, x0, 99\naddi x5, x0, 98\nHALT\n";
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env(forwarding);
++      assertNull(env.parse(program));
++      env.run();
++      assertEquals(8L, env.reg(4));
++      assertEquals(0L, env.reg(5));
++    }
++  }
++
++  @Test
++  public void jalrWaitsForItsBaseRegister() throws Exception {
++    String program = ".code\naddi x3, x0, 12\njalr x1, 0(x3)\naddi x5, x0, 1\nHALT\n";
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env(forwarding);
++      assertNull(env.parse(program));
++      env.run();
++      assertEquals(8L, env.reg(1));
++      assertEquals(0L, env.reg(5));
++    }
++  }
++
++  @Test
++  public void invalidOperandsAndFarTargetsAreRejected() throws Exception {
++    String[] invalid = {"lui x1, 0x100000", "lui x1, -524289", "beq x1, x2, nowhere", "jal x1, nowhere", "jalr x1, 2048(x2)"};
++    for (String line : invalid) {
++      assertNotNull("Should be rejected: " + line, new Env(false).parse(".code\n" + line + "\nHALT"));
++    }
++    StringBuilder far = new StringBuilder(".code\nbeq x0, x0, far\n");
++    for (int i = 0; i < 1100; i++) {
++      far.append("addi x0, x0, 0\n");
++    }
++    far.append("far: HALT\n");
++    assertNotNull("A branch of more than 4 KiB must be rejected", new Env(false).parse(far.toString()));
++
++    StringBuilder near = new StringBuilder(".code\nbeq x0, x0, near\n");
++    for (int i = 0; i < 1000; i++) {
++      near.append("addi x0, x0, 0\n");
++    }
++    near.append("near: HALT\n");
++    assertNull(new Env(false).parse(near.toString()));
++  }
++}
+diff -ruN a/src/test/java/org/edumips64/core/is/RiscvLoadStoreTest.java b/src/test/java/org/edumips64/core/is/RiscvLoadStoreTest.java
+--- a/src/test/java/org/edumips64/core/is/RiscvLoadStoreTest.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/test/java/org/edumips64/core/is/RiscvLoadStoreTest.java	2026-11-12 19:54:44.320552291 +0100
+@@ -0,0 +1,167 @@
++package org.edumips64.core.is;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.fail;
++
++import org.edumips64.core.BitSet32;
++import org.edumips64.core.CPU;
++import org.edumips64.core.CacheSimulator;
++import org.edumips64.core.IOManager;
++import org.edumips64.core.Memory;
++import org.edumips64.core.SymbolTable;
++import org.edumips64.core.parser.Parser;
++import org.edumips64.core.parser.ParserMultiException;
++import org.edumips64.utils.ConfigKey;
++import org.edumips64.utils.ConfigStore;
++import org.edumips64.utils.InMemoryConfigStore;
++import org.edumips64.utils.io.LocalFileUtils;
++import org.junit.Test;
++
++/** Tests of the RISC-V (RV64I) load and store instructions. */
++public class RiscvLoadStoreTest {
++  private static class Env {
++    final ConfigStore config = new InMemoryConfigStore(ConfigStore.defaults);
++    final Memory memory = new Memory();
++    final CPU cpu;
++    final Parser parser;
++
++    Env(boolean forwarding) {
++      config.putString(ConfigKey.ISA, "riscv64");
++      config.putBoolean(ConfigKey.FORWARDING, forwarding);
++      cpu = new CPU(memory, config, new BUBBLE());
++      SymbolTable symTab = new SymbolTable(memory);
++      IOManager iom = new IOManager(new LocalFileUtils(), memory);
++      InstructionBuilder builder = new InstructionBuilder(memory, iom, cpu, new CacheSimulator(), config);
++      parser = new Parser(new LocalFileUtils(), symTab, memory, builder);
++    }
++
++    ParserMultiException parse(String code) throws Exception {
++      try {
++        parser.doParsing(code);
++      } catch (ParserMultiException e) {
++        if (e.hasErrors()) {
++          return e;
++        }
++      }
++      return null;
++    }
++
++    /** Runs until HALT; returns the exception raised during the execution, or null. */
++    Exception run() throws Exception {
++      cpu.setStatus(CPU.CPUStatus.RUNNING);
++      try {
++        for (int i = 0; i < 10000; i++) {
++          cpu.step();
++        }
++      } catch (HaltException e) {
++        return null;
++      } catch (Exception e) {
++        return e;
++      }
++      fail("The program did not terminate");
++      return null;
++    }
++
++    long reg(int n) {
++      return cpu.getRegister(n).getValue();
++    }
++  }
++
++  private static String encoding(String instruction) throws Exception {
++    Env env = new Env(false);
++    assertNull("Parse error in: " + instruction, env.parse(".code\n" + instruction + "\nHALT"));
++    BitSet32 repr = env.memory.getInstruction(0).getRepr();
++    return repr.getHexString().toUpperCase();
++  }
++
++  @Test
++  public void encodingsMatchTheSpecification() throws Exception {
++    String[][] cases = {
++      {"ld x9, 240(x10)", "0F053483"},
++      {"sd x9, 240(x10)", "0E953823"},
++      {"lb x1, 0(x2)", "00010083"},
++      {"lw x5, -4(x6)", "FFC32283"},
++      {"lbu x1, 1(x2)", "00114083"},
++      {"lwu x1, 4(x2)", "00416083"},
++      {"sb x7, 3(x8)", "007401A3"},
++      {"sw x5, -8(x6)", "FE532C23"},
++    };
++    for (String[] c : cases) {
++      assertEquals(c[0], c[1], encoding(c[0]));
++    }
++  }
++
++  private static final String PROGRAM =
++      ".data\n"
++          + "a: .word 0x0102030405060708\n"
++          + ".code\n"
++          // little-endian view of the data declared with .word
++          + "lb x3, 0(x0)\nlb x4, 7(x0)\nlh x5, 0(x0)\nlh x6, 6(x0)\nlw x7, 0(x0)\nlw x8, 4(x0)\nld x9, a(x0)\n"
++          // signed and unsigned loads of a doubleword of ones
++          + "addi x10, x0, -1\nsd x10, 16(x0)\nlb x11, 16(x0)\nlbu x12, 16(x0)\nlh x13, 16(x0)\nlhu x14, 16(x0)\n"
++          + "lw x15, 16(x0)\nlwu x16, 16(x0)\nld x17, 16(x0)\n"
++          // stores of different sizes in the same doubleword
++          + "sd x0, 24(x0)\naddi x18, x0, 0x123\nsb x18, 24(x0)\nsh x18, 26(x0)\nsw x18, 28(x0)\nld x19, 24(x0)\n"
++          // negative offset
++          + "addi x20, x0, 48\nsd x10, -8(x20)\nld x21, 40(x0)\n"
++          // load followed by an instruction that uses the loaded value
++          + "ld x22, 0(x0)\nadd x23, x22, x22\n"
++          + "HALT\n";
++
++  private static final long[][] EXPECTED = {
++    {3, 8}, {4, 1}, {5, 0x0708}, {6, 0x0102}, {7, 0x05060708L}, {8, 0x01020304L}, {9, 0x0102030405060708L},
++    {11, -1}, {12, 255}, {13, -1}, {14, 65535}, {15, -1}, {16, 4294967295L}, {17, -1},
++    {19, 0x0000012301230023L}, {21, -1}, {22, 0x0102030405060708L}, {23, 0x0204060A0C0E1011L - 0L}
++  };
++
++  private void runAndCheck(boolean forwarding) throws Exception {
++    Env env = new Env(forwarding);
++    assertNull(env.parse(PROGRAM));
++    assertNull(env.run());
++    for (long[] e : EXPECTED) {
++      long expected = e[1];
++      if (e[0] == 23) {
++        expected = 0x0102030405060708L * 2;
++      }
++      assertEquals("x" + e[0] + " (forwarding: " + forwarding + ")", expected, env.reg((int) e[0]));
++    }
++  }
++
++  @Test
++  public void programGivesTheExpectedResultsWithoutForwarding() throws Exception {
++    runAndCheck(false);
++  }
++
++  @Test
++  public void programGivesTheExpectedResultsWithForwarding() throws Exception {
++    runAndCheck(true);
++  }
++
++  @Test
++  public void misalignedAccessesRaiseAnError() throws Exception {
++    String[] programs = {
++      ".code\nlw x1, 2(x0)\nHALT", ".code\nlh x1, 1(x0)\nHALT", ".code\nld x1, 4(x0)\nHALT",
++      ".code\nsw x1, 6(x0)\nHALT", ".code\nsd x1, 12(x0)\nHALT"
++    };
++    for (String program : programs) {
++      Env env = new Env(false);
++      assertNull(env.parse(program));
++      Exception e = env.run();
++      assertNotNull("Should fail: " + program, e);
++      assertEquals(program, "NotAlignException", e.getClass().getSimpleName());
++    }
++  }
++
++  @Test
++  public void invalidOperandsAreRejected() throws Exception {
++    String[] invalid = {
++      "lw x1, 2048(x2)", "sd x1, -2049(x2)", "lw x1, 4(r2)", "lw x1, 4($t0)", "sd x1, 4(x32)", "lb x1, x2"
++    };
++    for (String line : invalid) {
++      assertNotNull("Should be rejected: " + line, new Env(false).parse(".code\n" + line + "\nHALT"));
++    }
++    assertNull(new Env(false).parse(".code\nlw x1, 2047(x2)\nsd x1, -2048(x2)\nHALT"));
++  }
++}
+diff -ruN a/src/test/java/org/edumips64/core/is/RiscvMulDivTest.java b/src/test/java/org/edumips64/core/is/RiscvMulDivTest.java
+--- a/src/test/java/org/edumips64/core/is/RiscvMulDivTest.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/test/java/org/edumips64/core/is/RiscvMulDivTest.java	2026-11-12 19:54:44.320603729 +0100
+@@ -0,0 +1,159 @@
++package org.edumips64.core.is;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.fail;
++
++import org.edumips64.core.CPU;
++import org.edumips64.core.CacheSimulator;
++import org.edumips64.core.IOManager;
++import org.edumips64.core.Memory;
++import org.edumips64.core.SymbolTable;
++import org.edumips64.core.parser.Parser;
++import org.edumips64.core.parser.ParserMultiException;
++import org.edumips64.utils.ConfigKey;
++import org.edumips64.utils.ConfigStore;
++import org.edumips64.utils.InMemoryConfigStore;
++import org.edumips64.utils.io.LocalFileUtils;
++import org.junit.Test;
++
++/** Tests of the RISC-V (RV64IM) multiplication and division instructions. */
++public class RiscvMulDivTest {
++  private static class Env {
++    final ConfigStore config = new InMemoryConfigStore(ConfigStore.defaults);
++    final Memory memory = new Memory();
++    final CPU cpu;
++    final Parser parser;
++
++    Env(String isa, boolean forwarding) {
++      config.putString(ConfigKey.ISA, isa);
++      config.putBoolean(ConfigKey.FORWARDING, forwarding);
++      cpu = new CPU(memory, config, new BUBBLE());
++      SymbolTable symTab = new SymbolTable(memory);
++      IOManager iom = new IOManager(new LocalFileUtils(), memory);
++      InstructionBuilder builder = new InstructionBuilder(memory, iom, cpu, new CacheSimulator(), config);
++      parser = new Parser(new LocalFileUtils(), symTab, memory, builder);
++    }
++
++    ParserMultiException parse(String code) throws Exception {
++      try {
++        parser.doParsing(code);
++      } catch (ParserMultiException e) {
++        if (e.hasErrors()) {
++          return e;
++        }
++      }
++      return null;
++    }
++
++    void run() throws Exception {
++      cpu.setStatus(CPU.CPUStatus.RUNNING);
++      try {
++        for (int i = 0; i < 10000; i++) {
++          cpu.step();
++        }
++      } catch (HaltException e) {
++        return;
++      }
++      fail("The program did not terminate");
++    }
++
++    long reg(int n) {
++      return cpu.getRegister(n).getValue();
++    }
++
++    String encodingAt(int address) throws Exception {
++      return memory.getInstruction(address).getRepr().getHexString().toUpperCase();
++    }
++  }
++
++  private static String encoding(String instruction) throws Exception {
++    Env env = new Env("riscv64", false);
++    assertNull("Parse error in: " + instruction, env.parse(".code\n" + instruction + "\nHALT"));
++    return env.encodingAt(0);
++  }
++
++  @Test
++  public void encodingsMatchTheSpecification() throws Exception {
++    String[][] cases = {
++      {"mul x1, x2, x3", "023100B3"}, {"mulh x1, x2, x3", "023110B3"}, {"mulhsu x1, x2, x3", "023120B3"},
++      {"mulhu x1, x2, x3", "023130B3"}, {"div x1, x2, x3", "023140B3"}, {"divu x1, x2, x3", "023150B3"},
++      {"rem x1, x2, x3", "023160B3"}, {"remu x1, x2, x3", "023170B3"}, {"mulw x1, x2, x3", "023100BB"},
++      {"divw x1, x2, x3", "023140BB"}, {"divuw x1, x2, x3", "023150BB"}, {"remw x1, x2, x3", "023160BB"},
++      {"remuw x1, x2, x3", "023170BB"},
++    };
++    for (String[] c : cases) {
++      assertEquals(c[0], c[1], encoding(c[0]));
++    }
++  }
++
++  private void run(String program, boolean forwarding, long[][] expected) throws Exception {
++    Env env = new Env("riscv64", forwarding);
++    assertNull(env.parse(program));
++    env.run();
++    for (long[] e : expected) {
++      assertEquals("x" + e[0] + " (forwarding: " + forwarding + ")", e[1], env.reg((int) e[0]));
++    }
++  }
++
++  @Test
++  public void productsGiveTheLowAndTheHighPart() throws Exception {
++    String program = ".code\n"
++        + "addi x1, x0, 6\naddi x2, x0, 7\naddi x3, x0, -6\nmul x4, x1, x2\nmul x5, x3, x2\n"
++        + "addi x6, x0, 1\nslli x6, x6, 63\naddi x7, x0, 2\n"
++        + "mul x8, x6, x7\nmulhu x9, x6, x7\nmulh x10, x6, x7\n"
++        + "addi x11, x0, -1\nmulhu x12, x11, x11\nmulh x13, x11, x11\nmulhsu x14, x11, x2\nmulhsu x15, x2, x11\n"
++        + "HALT\n";
++    long[][] expected = {{4, 42}, {5, -42}, {8, 0}, {9, 1}, {10, -1}, {12, -2}, {13, 0}, {14, -1}, {15, 6}};
++    run(program, false, expected);
++    run(program, true, expected);
++  }
++
++  @Test
++  public void signedDivisionAndRemainder() throws Exception {
++    String program = ".code\n"
++        + "addi x16, x0, 7\naddi x17, x0, 2\naddi x18, x0, -7\naddi x19, x0, -2\n"
++        + "div x20, x16, x17\nrem x21, x16, x17\ndiv x22, x18, x17\nrem x23, x18, x17\n"
++        + "div x24, x16, x19\nrem x25, x16, x19\ndiv x26, x18, x19\nrem x27, x18, x19\n"
++        + "div x28, x16, x0\ndivu x29, x16, x0\nrem x30, x16, x0\nremu x31, x16, x0\n"
++        + "HALT\n";
++    long[][] expected = {{20, 3}, {21, 1}, {22, -3}, {23, -1}, {24, -3}, {25, 1}, {26, 3}, {27, -1},
++        {28, -1}, {29, -1}, {30, 7}, {31, 7}};
++    run(program, false, expected);
++    run(program, true, expected);
++  }
++
++  @Test
++  public void overflowAndUnsignedDivision() throws Exception {
++    String program = ".code\n"
++        + "addi x1, x0, 1\nslli x1, x1, 63\naddi x2, x0, -1\ndiv x3, x1, x2\nrem x4, x1, x2\n"
++        + "addi x5, x0, 2\ndivu x6, x2, x5\nremu x7, x2, x5\ndivu x8, x2, x1\nremu x9, x2, x1\n"
++        + "addi x10, x0, 5\ndivu x11, x10, x1\nremu x12, x10, x1\n"
++        + "HALT\n";
++    long[][] expected = {{3, Long.MIN_VALUE}, {4, 0}, {6, Long.MAX_VALUE}, {7, 1}, {8, 1}, {9, Long.MAX_VALUE},
++        {11, 0}, {12, 5}};
++    run(program, false, expected);
++    run(program, true, expected);
++  }
++
++  @Test
++  public void wordVariantsWorkOnThe32LowBits() throws Exception {
++    String program = ".code\n"
++        + "lui x1, 0x80000\naddiw x2, x1, -1\naddi x3, x0, 2\nmulw x4, x2, x3\naddi x5, x0, -1\n"
++        + "divw x6, x1, x5\nremw x7, x1, x5\ndivuw x8, x5, x3\nremuw x9, x5, x3\n"
++        + "divw x10, x2, x0\nremw x11, x2, x0\ndivuw x12, x2, x0\nremuw x13, x1, x0\n"
++        + "HALT\n";
++    long[][] expected = {{4, -2}, {6, -2147483648L}, {7, 0}, {8, 2147483647L}, {9, 1}, {10, -1},
++        {11, 2147483647L}, {12, -1}, {13, -2147483648L}};
++    run(program, false, expected);
++    run(program, true, expected);
++  }
++
++  @Test
++  public void theseInstructionsAreNotAvailableInMips64Mode() throws Exception {
++    assertNotNull(new Env("mips64", false).parse(".code\nMUL r1, r2, r3\nSYSCALL 0\n"));
++    assertNotNull(new Env("mips64", false).parse(".code\nREM r1, r2, r3\nSYSCALL 0\n"));
++    assertNotNull(new Env("mips64", false).parse(".code\nMULHU r1, r2, r3\nSYSCALL 0\n"));
++  }
++}
+diff -ruN a/src/test/java/org/edumips64/core/is/RiscvPseudoTest.java b/src/test/java/org/edumips64/core/is/RiscvPseudoTest.java
+--- a/src/test/java/org/edumips64/core/is/RiscvPseudoTest.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/test/java/org/edumips64/core/is/RiscvPseudoTest.java	2026-11-12 19:54:44.320652778 +0100
+@@ -0,0 +1,183 @@
++package org.edumips64.core.is;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertTrue;
++import static org.junit.Assert.fail;
++
++import org.edumips64.core.CPU;
++import org.edumips64.core.CacheSimulator;
++import org.edumips64.core.IOManager;
++import org.edumips64.core.Memory;
++import org.edumips64.core.SymbolTable;
++import org.edumips64.core.parser.Parser;
++import org.edumips64.core.parser.ParserException;
++import org.edumips64.core.parser.ParserMultiException;
++import org.edumips64.utils.ConfigKey;
++import org.edumips64.utils.ConfigStore;
++import org.edumips64.utils.InMemoryConfigStore;
++import org.edumips64.utils.io.LocalFileUtils;
++import org.junit.Test;
++
++/** Tests of the RISC-V pseudo-instructions: nop, mv, li, j, ret, beqz and bnez. */
++public class RiscvPseudoTest {
++  private static class Env {
++    final ConfigStore config = new InMemoryConfigStore(ConfigStore.defaults);
++    final Memory memory = new Memory();
++    final CPU cpu;
++    final Parser parser;
++
++    Env(String isa, boolean forwarding) {
++      config.putString(ConfigKey.ISA, isa);
++      config.putBoolean(ConfigKey.FORWARDING, forwarding);
++      cpu = new CPU(memory, config, new BUBBLE());
++      SymbolTable symTab = new SymbolTable(memory);
++      IOManager iom = new IOManager(new LocalFileUtils(), memory);
++      InstructionBuilder builder = new InstructionBuilder(memory, iom, cpu, new CacheSimulator(), config);
++      parser = new Parser(new LocalFileUtils(), symTab, memory, builder);
++    }
++
++    ParserMultiException parse(String code) throws Exception {
++      try {
++        parser.doParsing(code);
++      } catch (ParserMultiException e) {
++        if (e.hasErrors()) {
++          return e;
++        }
++      }
++      return null;
++    }
++
++    void run() throws Exception {
++      cpu.setStatus(CPU.CPUStatus.RUNNING);
++      try {
++        for (int i = 0; i < 100000; i++) {
++          cpu.step();
++        }
++      } catch (HaltException e) {
++        return;
++      }
++      fail("The program did not terminate");
++    }
++
++    long reg(int n) {
++      return cpu.getRegister(n).getValue();
++    }
++
++    String encodingAt(int address) throws Exception {
++      return memory.getInstruction(address).getRepr().getHexString().toUpperCase();
++    }
++  }
++
++  private static String encoding(String program, int address) throws Exception {
++    Env env = new Env("riscv64", false);
++    assertNull("Parse error in: " + program, env.parse(program));
++    return env.encodingAt(address);
++  }
++
++  @Test
++  public void pseudoInstructionsExpandToTheExpectedInstructions() throws Exception {
++    assertEquals("00000013", encoding(".code\nnop\nHALT", 0));          // addi x0, x0, 0
++    assertEquals("00030293", encoding(".code\nmv x5, x6\nHALT", 0));    // addi x5, x6, 0
++    assertEquals("06400293", encoding(".code\nli x5, 100\nHALT", 0));   // addi x5, x0, 100
++    assertEquals("FFF00293", encoding(".code\nli x5, -1\nHALT", 0));    // addi x5, x0, -1
++    assertEquals("0080006F", encoding(".code\nj l\nnop\nl: HALT", 0));  // jal x0, +8
++    assertEquals("00008067", encoding(".code\nret\nHALT", 0));          // jalr x0, 0(x1)
++    assertEquals("00008463", encoding(".code\nbeqz x1, l\nnop\nl: HALT", 0));  // beq x1, x0, +8
++    assertEquals("00009463", encoding(".code\nbnez x1, l\nnop\nl: HALT", 0));  // bne x1, x0, +8
++  }
++
++  @Test
++  public void liLoadsConstantsOfAnySize() throws Exception {
++    String program = ".code\nli x1, 100000\nli x2, 0x12345678\nli x3, -100000\nli x4, 2047\nli x5, -2048\n"
++        + "li x6, 2048\nli x7, 0x7FFFF7FF\nli x8, 0x12345000\nli x9, -2147483648\nli x10, 0x7FFFFFFF\nli x11, 0x7FFFF800\nHALT\n";
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env("riscv64", forwarding);
++      assertNull(env.parse(program));
++      env.run();
++      assertEquals(100000L, env.reg(1));
++      assertEquals(0x12345678L, env.reg(2));
++      assertEquals(-100000L, env.reg(3));
++      assertEquals(2047L, env.reg(4));
++      assertEquals(-2048L, env.reg(5));
++      assertEquals(2048L, env.reg(6));
++      assertEquals(0x7FFFF7FFL, env.reg(7));
++      assertEquals(0x12345000L, env.reg(8));
++      assertEquals(-2147483648L, env.reg(9));
++      assertEquals(2147483647L, env.reg(10));
++      assertEquals(0x7FFFF800L, env.reg(11));
++    }
++  }
++
++  @Test
++  public void liUsesOneInstructionForSmallConstantsAndTwoForTheOthers() throws Exception {
++    Env env = new Env("riscv64", true);
++    assertNull(env.parse(".code\nli x1, 100\nli x2, 100000\nli x3, 0x12345000\nHALT\n"));
++    env.run();
++    // addi (1) + lui and addi (2) + lui only (1) + halt (1)
++    assertEquals(5, env.cpu.getInstructions());
++
++    // The constants near 2^31 need lui and addiw.
++    env = new Env("riscv64", true);
++    assertNull(env.parse(".code\nli x1, 0x7FFFFFFF\nHALT\n"));
++    env.run();
++    assertEquals(3, env.cpu.getInstructions());
++  }
++
++  @Test
++  public void constantsThatCannotBeLoadedAreRejected() throws Exception {
++    String[] unsupported = {"li x1, 4294967296", "li x1, 0x80000000", "li x1, abc"};
++    for (String line : unsupported) {
++      assertNotNull("Should be rejected: " + line, new Env("riscv64", false).parse(".code\n" + line + "\nHALT"));
++    }
++  }
++
++  @Test
++  public void jumpsAndBranchesPseudoInstructionsWork() throws Exception {
++    // j and a label on an instruction that expands to two instructions
++    String jumps = ".code\nj skip\nstart: li x2, 100000\nj done\nskip: j start\ndone: HALT\n";
++    // ret returns from a function called with jal
++    String call = ".code\njal x1, f\nHALT\nf: li x5, 7\nret\n";
++    // beqz and bnez in a loop that sums from 5 to 1
++    String loop = ".code\nli x1, 0\nli x2, 5\nloop: add x1, x1, x2\naddi x2, x2, -1\nbnez x2, loop\nbeqz x2, end\nli x1, 99\nend: HALT\n";
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env("riscv64", forwarding);
++      assertNull(env.parse(jumps));
++      env.run();
++      assertEquals(100000L, env.reg(2));
++
++      env = new Env("riscv64", forwarding);
++      assertNull(env.parse(call));
++      env.run();
++      assertEquals(7L, env.reg(5));
++
++      env = new Env("riscv64", forwarding);
++      assertNull(env.parse(loop));
++      env.run();
++      assertEquals(15L, env.reg(1));
++    }
++  }
++
++  @Test
++  public void errorsPointToTheRowsOfTheOriginalCode() throws Exception {
++    // li expands to two instructions, but the error is in row 3 of the program written by the user.
++    ParserMultiException e = new Env("riscv64", false).parse(".code\nli x1, 100000\nbadinstr x1\nHALT\n");
++    assertNotNull(e);
++    boolean found = false;
++    for (ParserException pe : e.getExceptionList()) {
++      if (pe.isError()) {
++        assertEquals(3, pe.getRow());
++        found = true;
++      }
++    }
++    assertTrue(found);
++  }
++
++  @Test
++  public void thePseudoInstructionsAreNotAvailableInMips64Mode() throws Exception {
++    assertNotNull(new Env("mips64", false).parse(".code\nMV r1, r2\nSYSCALL 0\n"));
++    assertNotNull(new Env("mips64", false).parse(".code\nLI r1, 5\nSYSCALL 0\n"));
++    assertNotNull(new Env("mips64", false).parse(".code\nRET\nSYSCALL 0\n"));
++  }
++}
+diff -ruN a/src/test/java/org/edumips64/core/is/RiscvSystemTest.java b/src/test/java/org/edumips64/core/is/RiscvSystemTest.java
+--- a/src/test/java/org/edumips64/core/is/RiscvSystemTest.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/test/java/org/edumips64/core/is/RiscvSystemTest.java	2026-11-12 19:54:44.320706436 +0100
+@@ -0,0 +1,147 @@
++package org.edumips64.core.is;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.fail;
++
++import org.edumips64.core.CPU;
++import org.edumips64.core.CacheSimulator;
++import org.edumips64.core.IOManager;
++import org.edumips64.core.Memory;
++import org.edumips64.core.SymbolTable;
++import org.edumips64.core.parser.Parser;
++import org.edumips64.core.parser.ParserMultiException;
++import org.edumips64.utils.ConfigKey;
++import org.edumips64.utils.ConfigStore;
++import org.edumips64.utils.InMemoryConfigStore;
++import org.edumips64.utils.io.LocalFileUtils;
++import org.edumips64.utils.io.StringWriter;
++import org.junit.Test;
++
++/** Tests of the RISC-V (RV64I) ecall, ebreak and fence instructions. */
++public class RiscvSystemTest {
++  private static class Env {
++    final ConfigStore config = new InMemoryConfigStore(ConfigStore.defaults);
++    final Memory memory = new Memory();
++    final StringWriter stdout = new StringWriter();
++    final CPU cpu;
++    final Parser parser;
++
++    Env(String isa, boolean forwarding) {
++      config.putString(ConfigKey.ISA, isa);
++      config.putBoolean(ConfigKey.FORWARDING, forwarding);
++      cpu = new CPU(memory, config, new BUBBLE());
++      SymbolTable symTab = new SymbolTable(memory);
++      IOManager iom = new IOManager(new LocalFileUtils(), memory);
++      iom.setStdOutput(stdout);
++      InstructionBuilder builder = new InstructionBuilder(memory, iom, cpu, new CacheSimulator(), config);
++      parser = new Parser(new LocalFileUtils(), symTab, memory, builder);
++    }
++
++    ParserMultiException parse(String code) throws Exception {
++      try {
++        parser.doParsing(code);
++      } catch (ParserMultiException e) {
++        if (e.hasErrors()) {
++          return e;
++        }
++      }
++      return null;
++    }
++
++    /** Runs the program; returns null if it terminates normally, or the exception that stopped it. */
++    Exception run() throws Exception {
++      cpu.setStatus(CPU.CPUStatus.RUNNING);
++      try {
++        for (int i = 0; i < 10000; i++) {
++          cpu.step();
++        }
++      } catch (HaltException e) {
++        return null;
++      } catch (Exception e) {
++        return e;
++      }
++      fail("The program did not terminate");
++      return null;
++    }
++
++    long reg(int n) {
++      return cpu.getRegister(n).getValue();
++    }
++
++    String encodingAt(int address) throws Exception {
++      return memory.getInstruction(address).getRepr().getHexString().toUpperCase();
++    }
++  }
++
++  @Test
++  public void encodingsMatchTheSpecification() throws Exception {
++    Env env = new Env("riscv64", false);
++    assertNull(env.parse(".code\necall\nebreak\nfence\nHALT\n"));
++    assertEquals("00000073", env.encodingAt(0));
++    assertEquals("00100073", env.encodingAt(4));
++    assertEquals("0FF0000F", env.encodingAt(8));
++  }
++
++  @Test
++  public void ecallWithServiceZeroTerminatesTheProgram() throws Exception {
++    // a7 is written by the instruction just before the ecall: the ecall must wait for it.
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env("riscv64", forwarding);
++      assertNull(env.parse(".code\naddi x5, x0, 7\naddi x17, x0, 0\necall\n"));
++      assertNull(env.run());
++      assertEquals(7L, env.reg(5));
++    }
++  }
++
++  @Test
++  public void ecallPrintsWithTheFormattedOutputService() throws Exception {
++    String program = ".data\nfmt: .asciiz \"n=%d\\n\"\n.code\n"
++        + "addi x5, x0, 0\nsd x5, 16(x0)\naddi x6, x0, 42\nsd x6, 24(x0)\n"
++        + "addi x10, x0, 16\naddi x17, x0, 5\necall\n"
++        + "addi x7, x10, 0\n"
++        + "addi x17, x0, 0\necall\n";
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env("riscv64", forwarding);
++      assertNull(env.parse(program));
++      assertNull(env.run());
++      assertEquals("n=42\n", env.stdout.toString());
++      // The result of the service (the number of characters written) is returned in a0.
++      assertEquals(5L, env.reg(7));
++    }
++  }
++
++  @Test
++  public void anUnknownServiceStopsTheProgramWithAnError() throws Exception {
++    Env env = new Env("riscv64", false);
++    assertNull(env.parse(".code\naddi x17, x0, 9\necall\nHALT\n"));
++    assertNotNull(env.run());
++  }
++
++  @Test
++  public void ebreakRaisesABreak() throws Exception {
++    Env env = new Env("riscv64", false);
++    assertNull(env.parse(".code\naddi x5, x0, 1\nebreak\nHALT\n"));
++    Exception e = env.run();
++    assertNotNull(e);
++    assertEquals("BreakException", e.getClass().getSimpleName());
++  }
++
++  @Test
++  public void fenceDoesNothing() throws Exception {
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env("riscv64", forwarding);
++      assertNull(env.parse(".code\naddi x5, x0, 1\nfence\naddi x5, x5, 1\nHALT\n"));
++      assertNull(env.run());
++      assertEquals(2L, env.reg(5));
++    }
++  }
++
++  @Test
++  public void theseInstructionsAreNotAvailableInMips64Mode() throws Exception {
++    assertNotNull(new Env("mips64", false).parse(".code\nECALL\nSYSCALL 0\n"));
++    assertNotNull(new Env("mips64", false).parse(".code\nFENCE\nSYSCALL 0\n"));
++    assertNotNull(new Env("mips64", false).parse(".code\nEBREAK\nSYSCALL 0\n"));
++  }
++}
+diff -ruN a/src/test/java/org/edumips64/core/is/RiscvWordTest.java b/src/test/java/org/edumips64/core/is/RiscvWordTest.java
+--- a/src/test/java/org/edumips64/core/is/RiscvWordTest.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/test/java/org/edumips64/core/is/RiscvWordTest.java	2026-11-12 19:54:44.320756651 +0100
+@@ -0,0 +1,143 @@
++package org.edumips64.core.is;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.fail;
++
++import org.edumips64.core.CPU;
++import org.edumips64.core.CacheSimulator;
++import org.edumips64.core.IOManager;
++import org.edumips64.core.Memory;
++import org.edumips64.core.SymbolTable;
++import org.edumips64.core.parser.Parser;
++import org.edumips64.core.parser.ParserMultiException;
++import org.edumips64.utils.ConfigKey;
++import org.edumips64.utils.ConfigStore;
++import org.edumips64.utils.InMemoryConfigStore;
++import org.edumips64.utils.io.LocalFileUtils;
++import org.junit.Test;
++
++/** Tests of the RISC-V (RV64I) 32-bit variants: addw, subw, sllw, srlw, sraw, addiw, slliw, srliw and sraiw. */
++public class RiscvWordTest {
++  private static class Env {
++    final ConfigStore config = new InMemoryConfigStore(ConfigStore.defaults);
++    final Memory memory = new Memory();
++    final CPU cpu;
++    final Parser parser;
++
++    Env(String isa, boolean forwarding) {
++      config.putString(ConfigKey.ISA, isa);
++      config.putBoolean(ConfigKey.FORWARDING, forwarding);
++      cpu = new CPU(memory, config, new BUBBLE());
++      SymbolTable symTab = new SymbolTable(memory);
++      IOManager iom = new IOManager(new LocalFileUtils(), memory);
++      InstructionBuilder builder = new InstructionBuilder(memory, iom, cpu, new CacheSimulator(), config);
++      parser = new Parser(new LocalFileUtils(), symTab, memory, builder);
++    }
++
++    ParserMultiException parse(String code) throws Exception {
++      try {
++        parser.doParsing(code);
++      } catch (ParserMultiException e) {
++        if (e.hasErrors()) {
++          return e;
++        }
++      }
++      return null;
++    }
++
++    void run() throws Exception {
++      cpu.setStatus(CPU.CPUStatus.RUNNING);
++      try {
++        for (int i = 0; i < 10000; i++) {
++          cpu.step();
++        }
++      } catch (HaltException e) {
++        return;
++      }
++      fail("The program did not terminate");
++    }
++
++    long reg(int n) {
++      return cpu.getRegister(n).getValue();
++    }
++
++    String encodingAt(int address) throws Exception {
++      return memory.getInstruction(address).getRepr().getHexString().toUpperCase();
++    }
++  }
++
++  private static String encoding(String instruction) throws Exception {
++    Env env = new Env("riscv64", false);
++    assertNull("Parse error in: " + instruction, env.parse(".code\n" + instruction + "\nHALT"));
++    return env.encodingAt(0);
++  }
++
++  @Test
++  public void encodingsMatchTheSpecification() throws Exception {
++    String[][] cases = {
++      {"addw x1, x2, x3", "003100BB"},
++      {"subw x1, x2, x3", "403100BB"},
++      {"sllw x1, x2, x3", "003110BB"},
++      {"srlw x1, x2, x3", "003150BB"},
++      {"sraw x1, x2, x3", "403150BB"},
++      {"addiw x1, x2, 5", "0051009B"},
++      {"slliw x1, x2, 3", "0031109B"},
++      {"srliw x1, x2, 3", "0031509B"},
++      {"sraiw x1, x2, 3", "4031509B"},
++    };
++    for (String[] c : cases) {
++      assertEquals(c[0], c[1], encoding(c[0]));
++    }
++  }
++
++  private static final String PROGRAM =
++      ".code\n"
++          + "lui x1, 0x80000\naddiw x1, x1, -1\naddi x2, x0, 1\n"
++          + "addw x3, x1, x2\nadd x4, x1, x2\nsubw x5, x0, x2\n"
++          + "lui x6, 0x80000\nsubw x8, x6, x2\n"
++          + "addi x9, x0, 1\nslliw x10, x9, 31\naddi x12, x0, 33\nsllw x11, x9, x12\n"
++          + "addi x13, x0, -1\nsrliw x14, x13, 1\nsrli x15, x13, 1\nsraiw x16, x13, 1\n"
++          + "addi x20, x0, -8\nsraw x22, x20, x2\nsrlw x23, x20, x2\n"
++          + "addi x18, x0, 1\nslli x18, x18, 32\naddi x18, x18, 1\naddw x19, x18, x0\n"
++          + "HALT\n";
++
++  @Test
++  public void thirtyTwoBitOperationsWrapAndExtendTheSign() throws Exception {
++    for (boolean forwarding : new boolean[] {false, true}) {
++      Env env = new Env("riscv64", forwarding);
++      assertNull(env.parse(PROGRAM));
++      env.run();
++      assertEquals("addiw wraps below zero", 2147483647L, env.reg(1));
++      assertEquals("addw wraps", -2147483648L, env.reg(3));
++      assertEquals("add does not wrap", 2147483648L, env.reg(4));
++      assertEquals(-1L, env.reg(5));
++      assertEquals("subw wraps", 2147483647L, env.reg(8));
++      assertEquals("slliw extends the sign", -2147483648L, env.reg(10));
++      assertEquals("sllw uses the low 5 bits of the amount", 2L, env.reg(11));
++      assertEquals("srliw is logical on 32 bits", 2147483647L, env.reg(14));
++      assertEquals("srli is logical on 64 bits", Long.MAX_VALUE, env.reg(15));
++      assertEquals("sraiw", -1L, env.reg(16));
++      assertEquals("sraw", -4L, env.reg(22));
++      assertEquals("srlw", 2147483644L, env.reg(23));
++      assertEquals("the upper 32 bits are ignored", 1L, env.reg(19));
++    }
++  }
++
++  @Test
++  public void invalidOperandsAreRejected() throws Exception {
++    String[] invalid = {"slliw x1, x2, 32", "slliw x1, x2, -1", "srliw x1, x2, 64", "addiw x1, x2, 2048", "addw x1, x2, 5"};
++    for (String line : invalid) {
++      assertNotNull("Should be rejected: " + line, new Env("riscv64", false).parse(".code\n" + line + "\nHALT"));
++    }
++    assertNull(new Env("riscv64", false).parse(".code\nslliw x1, x2, 31\naddiw x1, x2, 2047\nHALT"));
++  }
++
++  @Test
++  public void theseInstructionsAreNotAvailableInMips64Mode() throws Exception {
++    assertNotNull(new Env("mips64", false).parse(".code\nADDW r1, r2, r3\nSYSCALL 0\n"));
++    assertNotNull(new Env("mips64", false).parse(".code\nADDIW r1, r2, 3\nSYSCALL 0\n"));
++    assertNotNull(new Env("mips64", false).parse(".code\nSLLIW r1, r2, 3\nSYSCALL 0\n"));
++  }
++}
+diff -ruN a/src/test/java/org/edumips64/core/parser/RiscvRegisterNamesTest.java b/src/test/java/org/edumips64/core/parser/RiscvRegisterNamesTest.java
+--- a/src/test/java/org/edumips64/core/parser/RiscvRegisterNamesTest.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/test/java/org/edumips64/core/parser/RiscvRegisterNamesTest.java	2026-11-12 19:54:44.321194806 +0100
+@@ -0,0 +1,43 @@
++package org.edumips64.core.parser;
++
++import static org.junit.Assert.assertEquals;
++
++import org.junit.Test;
++
++public class RiscvRegisterNamesTest {
++  @Test
++  public void architecturalNames() {
++    for (int i = 0; i < 32; i++) {
++      assertEquals(i, RiscvRegisterNames.parse("x" + i));
++    }
++    assertEquals(5, RiscvRegisterNames.parse("X5"));
++  }
++
++  @Test
++  public void abiNames() {
++    assertEquals(0, RiscvRegisterNames.parse("zero"));
++    assertEquals(1, RiscvRegisterNames.parse("ra"));
++    assertEquals(2, RiscvRegisterNames.parse("sp"));
++    assertEquals(3, RiscvRegisterNames.parse("gp"));
++    assertEquals(4, RiscvRegisterNames.parse("tp"));
++    assertEquals(5, RiscvRegisterNames.parse("t0"));
++    assertEquals(7, RiscvRegisterNames.parse("t2"));
++    assertEquals(8, RiscvRegisterNames.parse("s0"));
++    assertEquals(8, RiscvRegisterNames.parse("fp"));
++    assertEquals(9, RiscvRegisterNames.parse("s1"));
++    assertEquals(10, RiscvRegisterNames.parse("a0"));
++    assertEquals(17, RiscvRegisterNames.parse("a7"));
++    assertEquals(18, RiscvRegisterNames.parse("s2"));
++    assertEquals(27, RiscvRegisterNames.parse("s11"));
++    assertEquals(28, RiscvRegisterNames.parse("t3"));
++    assertEquals(31, RiscvRegisterNames.parse("t6"));
++  }
++
++  @Test
++  public void invalidNames() {
++    String[] invalid = {null, "", "x", "x32", "x-1", "x01", "x100", "$t0", "$5", "r5", "R5", "a8", "t7", "s12", "foo"};
++    for (String name : invalid) {
++      assertEquals("name: " + name, -1, RiscvRegisterNames.parse(name));
++    }
++  }
++}
+diff -ruN a/src/test/java/org/edumips64/utils/cli/CliIsaTest.java b/src/test/java/org/edumips64/utils/cli/CliIsaTest.java
+--- a/src/test/java/org/edumips64/utils/cli/CliIsaTest.java	1970-01-01 01:00:00.000000000 +0100
++++ b/src/test/java/org/edumips64/utils/cli/CliIsaTest.java	2026-11-12 19:54:44.321613514 +0100
+@@ -0,0 +1,64 @@
++package org.edumips64.utils.cli;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNull;
++
++import org.edumips64.core.is.Isa;
++import org.edumips64.utils.ConfigKey;
++import org.edumips64.utils.ConfigStore;
++import org.edumips64.utils.InMemoryConfigStore;
++import org.junit.Test;
++
++/** Tests the ISA selection offered by the CLI shell. */
++public class CliIsaTest {
++  private static ConfigStore newStore() {
++    return new InMemoryConfigStore(ConfigStore.defaults);
++  }
++
++  @Test
++  public void parseIsaIsCaseInsensitiveAndTrims() {
++    assertEquals(Isa.RISCV64, Cli.parseIsa(" RiscV64 "));
++    assertEquals(Isa.MIPS64, Cli.parseIsa("mips64"));
++    assertNull(Cli.parseIsa("arm"));
++    assertNull(Cli.parseIsa(null));
++  }
++
++  @Test
++  public void defaultIsaIsMips() {
++    Cli cli = new Cli(newStore());
++    assertEquals(Isa.MIPS64, cli.getInstructionBuilder().getIsa());
++  }
++
++  @Test
++  public void isaCommandSwitchesInstructionSetAndResets() {
++    ConfigStore cs = newStore();
++    Cli cli = new Cli(cs);
++    cli.isa("riscv64");
++    assertEquals("riscv64", cs.getString(ConfigKey.ISA));
++    assertEquals(Isa.RISCV64, cli.getInstructionBuilder().getIsa());
++    cli.isa("mips64");
++    assertEquals(Isa.MIPS64, cli.getInstructionBuilder().getIsa());
++  }
++
++  @Test
++  public void unknownIsaLeavesConfigurationUnchanged() {
++    ConfigStore cs = newStore();
++    Cli cli = new Cli(cs);
++    cli.isa("foo");
++    assertEquals("mips64", cs.getString(ConfigKey.ISA));
++    assertEquals(Isa.MIPS64, cli.getInstructionBuilder().getIsa());
++  }
++
++  @Test
++  public void shellSessionDoesNotChangeTheStoredConfiguration() {
++    ConfigStore stored = newStore();
++    stored.putString(ConfigKey.ISA, "mips64");
++    stored.putBoolean(ConfigKey.FORWARDING, true);
++    ConfigStore session = InMemoryConfigStore.snapshotOf(stored);
++    assertEquals("mips64", session.getString(ConfigKey.ISA));
++    assertEquals(true, session.getBoolean(ConfigKey.FORWARDING));
++    new Cli(session).isa("riscv64");
++    assertEquals("riscv64", session.getString(ConfigKey.ISA));
++    assertEquals("mips64", stored.getString(ConfigKey.ISA));
++  }
++}
